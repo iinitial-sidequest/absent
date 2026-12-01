@@ -1,0 +1,12 @@
+{
+	"required": true,
+	"package": "net.noah.absent.mixin.client",
+	"compatibilityLevel": "JAVA_21",
+	"client": [
+		"EntityMixin",
+		"KeyMappingMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}

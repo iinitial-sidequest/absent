@@ -1,0 +1,38 @@
+{
+	"schemaVersion": 1,
+	"id": "absent",
+	"version": "${version}",
+	"name": "Absent",
+	"description": "",
+	"authors": [
+		"Note"
+	],
+	"contact": {
+		"homepage": "https://fabricmc.net/",
+		"sources": "https://github.com/FabricMC/fabric-example-mod"
+	},
+	"license": "CC0-1.0",
+	"icon": "assets/absent/icon.png",
+	"environment": "*",
+	"entrypoints": {
+		"main": [
+			"net.noah.absent.Absent"
+		],
+		"client": [
+			"net.noah.absent.client.AbsentClient"
+		]
+	},
+	"mixins": [
+		"absent.mixins.json",
+		{
+			"config": "absent.client.mixins.json",
+			"environment": "client"
+		}
+	],
+	"depends": {
+		"fabricloader": ">=0.19.3",
+		"minecraft": "~26.2",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
