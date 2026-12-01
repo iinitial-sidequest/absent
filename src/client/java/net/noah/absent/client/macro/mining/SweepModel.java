@@ -192,6 +192,17 @@ public final class SweepModel {
 
     public double yawOffset()   { return yawOff; }
     public double pitchOffset() { return pitchOff; }
+
+    /** Yaw offset the sweep will have {@code sec} from now (current period and amplitude held constant). */
+    public double yawOffsetAhead(double sec) {
+        return Math.exp(lnYawAmp) * Math.cos(Math.toRadians(absPhase + 360.0 * sec / Math.exp(lnPeriod)));
+    }
+
+    /** Pitch offset the sweep will have {@code sec} from now. */
+    public double pitchOffsetAhead(double sec) {
+        return Math.exp(lnPitchAmp)
+                * Math.cos(Math.toRadians(absPhase + 360.0 * sec / Math.exp(lnPeriod) + p.pitchLeadDeg));
+    }
     public boolean keyA()       { return keyA; }
     public boolean keyD()       { return keyD; }
     public boolean keyW()       { return keyW; }
