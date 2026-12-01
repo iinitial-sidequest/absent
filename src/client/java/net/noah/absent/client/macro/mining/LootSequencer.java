@@ -7,7 +7,11 @@ import java.util.Random;
  * recorded session. It knows nothing about Minecraft: the macro feeds it what it can see each tick
  * and acts on its answers, which keeps the timing logic unit-testable.
  *
- * Measured behaviour (strafe-heavy method), all in milliseconds:
+ * The player only stops digging AFTER "You uncovered a treasure chest!" (in the recording, 92% of attack
+ * releases follow that message within 3 s), so a chest merely being in view never makes this leave DIG:
+ * only an announcement does ({@link Config#fallbackSeenMs} can re-enable the old sighting trigger).
+ *
+ * Measured behaviour, all in milliseconds:
  *   chest message -> attack released      median 649   (p10 498, p90 846)
  *   attack released -> first right-click  median 162   (p10  86, p90 329)
  *   gap to the next chest's click         median 434   (p10 239, p90 1268)
@@ -30,7 +34,8 @@ public final class LootSequencer {
         public double gapMedian = 434, gapP10 = 239, gapP90 = 1268;  // click -> next chest's click
         public double holdP10 = 99,    holdP90 = 139;      // right-click hold
         public double lootTimeoutMs = 4500;                // never stay in LOOT longer than this
-        public double fallbackSeenMs = 250;                // chest seen with no message: react after this
+        /** Sighting-only trigger (no message): react after this many ms. Negative = disabled (default). */
+        public double fallbackSeenMs = -1;
         public double retryAfterMs = 900;                  // un-confirmed click: allow another try
     }
 
@@ -80,7 +85,7 @@ public final class LootSequencer {
     // ── per-tick update ────────────────────────────────────────────────────────────────────
 
     /**
-     * @param chestsAvailable chests that can still be clicked (in reach, line of sight, not already done)
+     * @param chestsAvailable chests that can still be clicked (announced, in reach, line of sight, not already done)
      * @param crosshairOnChest the game's own crosshair is currently on one of those chests
      */
     public void update(long now, int chestsAvailable, boolean crosshairOnChest) {
@@ -90,18 +95,20 @@ public final class LootSequencer {
             attack = true;
             use = false;
 
-            // A chest we never heard announced (message format changed?): react to the sighting.
-            if (chestsAvailable > 0 && now >= cooldownUntil) {
-                if (chestSeenSince < 0) chestSeenSince = now;
-                if (triggerAt < 0 && now - chestSeenSince >= cfg.fallbackSeenMs)
-                    triggerAt = chestSeenSince + (long) sample(cfg.reactP10, cfg.reactP90);
-            } else if (chestsAvailable == 0) {
-                chestSeenSince = -1;
+            // Optional: a chest we never heard announced. Off by default so the dig only stops after the message.
+            if (cfg.fallbackSeenMs >= 0) {
+                if (chestsAvailable > 0 && now >= cooldownUntil) {
+                    if (chestSeenSince < 0) chestSeenSince = now;
+                    if (triggerAt < 0 && now - chestSeenSince >= cfg.fallbackSeenMs)
+                        triggerAt = chestSeenSince + (long) sample(cfg.reactP10, cfg.reactP90);
+                } else if (chestsAvailable == 0) {
+                    chestSeenSince = -1;
+                }
             }
 
             if (triggerAt >= 0 && now >= triggerAt) {
                 if (chestsAvailable > 0) enterLoot(now);
-                else { triggerAt = -1; missed++; }   // announced but nothing reachable: keep digging
+                else if (now - triggerAt > 1500) { triggerAt = -1; missed++; }   // announced but nothing reachable: keep digging
             }
             return;
         }

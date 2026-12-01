@@ -15,6 +15,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.noah.absent.client.gui.widget.DoubleSliderWidget;
+import net.noah.absent.client.gui.widget.DropdownWidget;
 import net.noah.absent.client.gui.widget.SliderWidget;
 import net.noah.absent.client.gui.widget.ToggleWidget;
 import net.noah.absent.client.gui.widget.Widget;
@@ -34,16 +35,21 @@ import java.util.Map;
 import java.util.Random;
 
 /**
- * Gemstone-powder macro: digs a lane while sweeping the camera and strafing, and loots the
+ * Gemstone-powder macro: digs a lane while sweeping the camera and moving, and loots the
  * treasure chests that pop out of the blocks, the way the recorded session does.
  *
- * Two jobs, both driven by measurements from a recording of the player:
+ * Three jobs, all driven by measurements from a recording of the player:
  *
  *  DIG   Hold attack + sneak. One oscillator ({@link SweepModel}) drives the camera loop AND the
- *        W / A / D keys, so they stay phase-locked as they are for the human.
- *  LOOT  When "You uncovered a treasure chest!" arrives, {@link LootSequencer} decides when to stop
- *        attacking, when to click, and when to resume. The camera settles onto each chest and the
- *        click is only sent while the game's own crosshair is on it. Exactly one click per chest.
+ *        W / A / D keys, so they stay phase-locked as they are for the human. Two methods: "Forward"
+ *        (W held most of the time, short A/D taps; the default) and "Strafe" (A/D hand over each loop).
+ *  LANE  An invisible line is fixed at the start position and heading. {@link LaneKeeper} steers the
+ *        view toward a point ahead on that line and nudges the A/D taps, so the dig stays within about
+ *        a block of it.
+ *  LOOT  Digging only stops AFTER "You uncovered a treasure chest!" arrives. Only chests that appeared
+ *        around that message are clicked (leftover or unrelated chests are ignored). {@link LootSequencer}
+ *        decides when to stop attacking, when to click, and when to resume; the click is only sent while
+ *        the game's own crosshair is on the chest. Exactly one click per chest.
  *
  * The camera is moved in whole "mouse counts" (the same discrete steps a real mouse produces at
  * the player's sensitivity) and mirrors how {@code Entity#turn} updates the previous-rotation
@@ -84,12 +90,20 @@ public class Mining implements Macro {
     private static final long CLICK_RETRY_MS = 900;
     private static final long LOOTED_EXCLUDE_MS = 5000;
 
+    /** A chest counts as "announced" if it first appeared within this long of a chest message (either side). */
+    private static final long FRESH_MS = 1500;
+
+    // Measured sweep shapes (see SweepModel).
+    private static final double FWD_YAW = 22.0, FWD_PITCH = 12.0, FWD_PERIOD_MS = 550.0, FWD_LEAD = 79.0;
+    private static final double STR_YAW = 24.8, STR_PITCH = 13.0, STR_PERIOD_MS = 866.0, STR_LEAD = 76.0;
+
     // ── Settings (looked up on start) ─────────────────────────────────────────
 
     private ToggleWidget       w_stopHurt, w_stopStuck, w_snapCardinal, w_alertSound, w_mouseStep;
     private SliderWidget       w_stuckSec, w_maxYChange, w_laneLength;
     private SliderWidget       w_sweepYaw, w_sweepPitch, w_sweepPeriod, w_pitchCenter;
     private DoubleSliderWidget w_reaction, w_clickDelay;
+    private DropdownWidget     w_method;
 
     // ── Runtime state ─────────────────────────────────────────────────────────
 
@@ -125,6 +139,10 @@ public class Mining implements Macro {
     private BlockPos targetChest;
     private Vec3 aimOffset;          // set whenever a target is chosen
     private final Map<Long, Long> excludedUntil = new HashMap<>();
+    /** When each chest block was first noticed (ms on the macro clock). */
+    private final Map<Long, Long> chestFirstSeen = new HashMap<>();
+    /** Recent "You uncovered a treasure chest!" times (ms on the macro clock). */
+    private final ArrayDeque<Long> announceTimes = new ArrayDeque<>();
     private long lastClickKey = Long.MIN_VALUE;
 
     // stuck detection
@@ -159,12 +177,15 @@ public class Mining implements Macro {
         laneKeeper.reset();
         pitchDrift = 0;
 
+        sweep = null;                      // lets applySettings() re-read the Method dropdown for this run
         applySettings();
         sweep = new SweepModel(sweepParams, rnd);
         loot = new LootSequencer(lootCfg, rnd);
 
         targetChest = null;
         excludedUntil.clear();
+        chestFirstSeen.clear();
+        announceTimes.clear();
         lastClickKey = Long.MIN_VALUE;
         posHistory.clear();
         chestsLooted = 0;
@@ -177,7 +198,8 @@ public class Mining implements Macro {
         camera.reset();
         lastFrameNanos = 0;
 
-        say("Started. Lane heading " + String.format("%.0f", AimMath.wrap(laneYaw)) + " deg.", ChatFormatting.GREEN);
+        say("Started (" + (sweepParams.forward ? "Forward" : "Strafe") + " method). Lane heading "
+                + String.format("%.0f", AimMath.wrap(laneYaw)) + " deg.", ChatFormatting.GREEN);
     }
 
     @Override
@@ -216,6 +238,8 @@ public class Mining implements Macro {
         if (loot != null) loot.reset();
         targetChest = null;
         posHistory.clear();
+        announceTimes.clear();
+        chestFirstSeen.clear();
         smoothTicks = 8;
         smoothAlpha = START_ALPHA;
     }
@@ -249,12 +273,18 @@ public class Mining implements Macro {
         applySettings();
 
         // ── Camera targets ───────────────────────────────────────────────────
+        // Lane: where the invisible line is relative to us decides the view's centre heading and nudges A/D taps.
+        double steer = steerLane(p);
+        sweep.setStrafeBias(laneKeeper.strafeBias());
         sweep.step(TICK_SEC);
-        double yawC   = laneYaw + steerLane(p);
-        double pitchC = Humanizer.clamp(readSlider(w_pitchCenter, -4.4) + pitchDrift, -40, 25);
-        // The camera runs a little behind its goal (see SWEEP_LEAD_SEC), so aim at where the sweep will be.
-        double sweepYaw   = yawC + sweep.yawOffsetAhead(SWEEP_LEAD_SEC);
-        double sweepPitch = pitchC + sweep.pitchOffsetAhead(SWEEP_LEAD_SEC);
+
+        double yawC   = laneYaw + steer;
+        double pitchC = Humanizer.clamp(readSlider(w_pitchCenter, -3.0) + pitchDrift, -40, 25);
+        // The camera runs a little behind its goal (see SWEEP_LEAD_SEC), so aim at where the sweep will be, and
+        // boost it slightly to cancel the spring's amplitude loss so the on-screen swing equals the setting.
+        double comp = ampCompensation(sweep.periodSec());
+        double sweepYaw   = yawC + comp * sweep.yawOffsetAhead(SWEEP_LEAD_SEC);
+        double sweepPitch = pitchC + comp * sweep.pitchOffsetAhead(SWEEP_LEAD_SEC);
 
         // ── Chests ───────────────────────────────────────────────────────────
         List<BlockPos> chests = findChests(p, lv, now);
@@ -289,6 +319,8 @@ public class Mining implements Macro {
         camera.setTarget(desYaw, desPitch, tau, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
 
         // ── Keys ─────────────────────────────────────────────────────────────
+        // Movement keys keep following the sweep while looting, exactly as in the recording
+        // (only attack is released); the camera aim is what changes.
         Options o = mc.options;
         holdKey(o.keyShift);                                   // sneak the whole time
         setKey(o.keyUp,    sweep.keyW());
@@ -296,6 +328,12 @@ public class Mining implements Macro {
         setKey(o.keyRight, sweep.keyD());
         setKey(o.keyAttack, loot.wantAttack());
         setKey(o.keyUse,    loot.wantUse());
+    }
+
+    /** Gain the camera spring loses at the sweep frequency, as a boost factor (about 1.1 at 0.55 s). */
+    private static double ampCompensation(double periodSec) {
+        double wt = 2.0 * Math.PI / Math.max(0.2, periodSec) * SWEEP_TAU;
+        return 1.0 + wt * wt;
     }
 
     // ── Failsafes ─────────────────────────────────────────────────────────────
@@ -354,22 +392,37 @@ public class Mining implements Macro {
     // ── Lane keeping ──────────────────────────────────────────────────────────
 
     /**
-     * Returns the yaw steering offset that keeps the dig on its lane (see {@link LaneKeeper}: it learns the
-     * small constant correction the camera sweep needs, and wanders a little like a human heading does).
+     * Returns the yaw steering offset that keeps the dig on its invisible lane line (see {@link LaneKeeper}:
+     * the view aims at a point ahead on the line, and the strafe taps are nudged back toward it).
      * Also lets the pitch centre wander slowly.
      */
     private double steerLane(LocalPlayer p) {
         double[] right = AimMath.laneRight(laneYaw);
         double cross = (p.getX() - startX) * right[0] + (p.getZ() - startZ) * right[1];   // + = right of the lane
-        pitchDrift = Humanizer.ouStep(rnd, pitchDrift, 0, 0.005, 4.0);
+        pitchDrift = Humanizer.ouStep(rnd, pitchDrift, 0, 0.005, 2.0);
         return laneKeeper.step(cross, rnd);
     }
 
     // ── Chests ────────────────────────────────────────────────────────────────
 
-    /** Chests within reach and line of sight that haven't just been clicked / looted. */
+    /**
+     * True when this chest first appeared close in time to a "You uncovered a treasure chest!" message,
+     * i.e. it is one of the chests that message was about (not a leftover or someone else's).
+     */
+    private boolean isAnnounced(long firstSeenMs) {
+        for (long a : announceTimes) {
+            if (Math.abs(firstSeenMs - a) <= FRESH_MS) return true;
+        }
+        return false;
+    }
+
+    /** Announced chests within reach and line of sight that haven't just been clicked / looted. */
     private List<BlockPos> findChests(LocalPlayer p, ClientLevel lv, long now) {
-        if (tickNo % 40 == 0) excludedUntil.values().removeIf(until -> until < now);
+        if (tickNo % 40 == 0) {
+            excludedUntil.values().removeIf(until -> until < now);
+            chestFirstSeen.values().removeIf(seen -> now - seen > 60_000);
+            while (!announceTimes.isEmpty() && now - announceTimes.peekFirst() > 20_000) announceTimes.pollFirst();
+        }
 
         Vec3 eye = p.getEyePosition();
         double reach = Math.min(p.blockInteractionRange() - 0.25, 4.6);
@@ -383,7 +436,10 @@ public class Mining implements Macro {
                 for (int dz = -r; dz <= r; dz++) {
                     m.set(base.getX() + dx, base.getY() + dy, base.getZ() + dz);
                     if (!lv.getBlockState(m).is(Blocks.CHEST)) continue;
-                    Long until = excludedUntil.get(m.asLong());
+                    long key = m.asLong();
+                    long firstSeen = chestFirstSeen.computeIfAbsent(key, k -> now);
+                    if (!isAnnounced(firstSeen)) continue;      // not one the message was about
+                    Long until = excludedUntil.get(key);
                     if (until != null && until > now) continue;
                     Vec3 center = Vec3.atCenterOf(m);
                     if (center.distanceTo(eye) > reach) continue;
@@ -435,6 +491,7 @@ public class Mining implements Macro {
     private void handleMessage(String s) {
         long now = nowMs();
         if (s.contains("You uncovered a treasure chest")) {
+            announceTimes.addLast(now);
             loot.onChestAnnounced(now);
         } else if (s.contains("CHEST LOCKPICKED")) {
             loot.onLockpicked(now);
@@ -492,6 +549,7 @@ public class Mining implements Macro {
         w_laneLength   = find(SliderWidget.class,       "Lane Length (blocks)",  "General");
         w_snapCardinal = find(ToggleWidget.class,       "Snap To Cardinal",      "General");
         w_alertSound   = find(ToggleWidget.class,       "Alert Sound",           "General");
+        w_method       = find(DropdownWidget.class,     "Method",                "Tuning");
         w_sweepYaw     = find(SliderWidget.class,       "Sweep Yaw (deg)",       "Tuning");
         w_sweepPitch   = find(SliderWidget.class,       "Sweep Pitch (deg)",     "Tuning");
         w_sweepPeriod  = find(SliderWidget.class,       "Sweep Period (ms)",     "Tuning");
@@ -503,9 +561,24 @@ public class Mining implements Macro {
 
     /** Pushes the current slider values into the models (so tuning works while running). */
     private void applySettings() {
-        sweepParams.yawAmpDeg   = readSlider(w_sweepYaw, sweepParams.yawAmpDeg);
-        sweepParams.pitchAmpDeg = readSlider(w_sweepPitch, sweepParams.pitchAmpDeg);
-        sweepParams.periodSec   = readSlider(w_sweepPeriod, sweepParams.periodSec * 1000.0) / 1000.0;
+        // The sliders are expressed in the Forward method's units. The Strafe method uses its own measured
+        // shape, scaled by how far each slider is from the Forward default.
+        boolean forward = w_method == null || !"Strafe".equals(w_method.getCurrent());
+        double yawS    = readSlider(w_sweepYaw,    FWD_YAW);
+        double pitchS  = readSlider(w_sweepPitch,  FWD_PITCH);
+        double periodS = readSlider(w_sweepPeriod, FWD_PERIOD_MS);
+        if (sweep == null) sweepParams.forward = forward;      // the method is fixed once the macro is running
+        if (sweepParams.forward) {
+            sweepParams.yawAmpDeg    = yawS;
+            sweepParams.pitchAmpDeg  = pitchS;
+            sweepParams.periodSec    = periodS / 1000.0;
+            sweepParams.pitchLeadDeg = FWD_LEAD;
+        } else {
+            sweepParams.yawAmpDeg    = STR_YAW * yawS / FWD_YAW;
+            sweepParams.pitchAmpDeg  = STR_PITCH * pitchS / FWD_PITCH;
+            sweepParams.periodSec    = STR_PERIOD_MS * periodS / FWD_PERIOD_MS / 1000.0;
+            sweepParams.pitchLeadDeg = STR_LEAD;
+        }
         if (w_reaction != null) {
             lootCfg.reactP10 = w_reaction.getMinValue();
             lootCfg.reactP90 = Math.max(w_reaction.getMaxValue(), w_reaction.getMinValue() + 1);
