@@ -20,6 +20,7 @@ import net.noah.absent.client.gui.widget.ToggleWidget;
 import net.noah.absent.client.gui.widget.Widget;
 import net.noah.absent.client.gui.widget.WidgetManager;
 import net.noah.absent.client.macro.mining.AimMath;
+import net.noah.absent.client.macro.mining.CameraFilter;
 import net.noah.absent.client.macro.mining.Humanizer;
 import net.noah.absent.client.macro.mining.LaneKeeper;
 import net.noah.absent.client.macro.mining.LootSequencer;
@@ -67,8 +68,16 @@ public class Mining implements Macro {
     /** Camera eases back onto the sweep after looting / at start. */
     private static final double RETURN_ALPHA = 0.5;
     private static final double START_ALPHA = 0.35;
-    /** Hard cap on how far the view may turn in one tick (degrees). */
-    private static final double MAX_TURN_PER_TICK = 30.0;
+    /**
+     * Spring time constant (s) while simply following the sweep. Small, because the sweep is already smooth;
+     * the spring only rounds off the corners where one tick's target hands over to the next.
+     */
+    private static final double SWEEP_TAU = 0.03;
+    /**
+     * The camera lags its goal by one tick of interpolation plus about two spring time constants. The sweep
+     * is sampled this far ahead so the view still lines up with the A/D/W key phase.
+     */
+    private static final double SWEEP_LEAD_SEC = CameraFilter.TICK_SEC + 2 * SWEEP_TAU;
     /** While locked on a chest the sweep keeps a small residual wobble (fraction of its amplitude). */
     private static final double LOOT_WOBBLE = 0.12;
 
@@ -107,6 +116,10 @@ public class Mining implements Macro {
 
     private int smoothTicks;
     private double smoothAlpha = START_ALPHA;
+
+    /** Per-frame camera follower; the tick sets its target, {@link #frame()} moves the view. */
+    private final CameraFilter camera = new CameraFilter();
+    private long lastFrameNanos;
 
     // chest handling
     private BlockPos targetChest;
@@ -161,6 +174,8 @@ public class Mining implements Macro {
         tickNo = 0;
         smoothTicks = 10;
         smoothAlpha = START_ALPHA;
+        camera.reset();
+        lastFrameNanos = 0;
 
         say("Started. Lane heading " + String.format("%.0f", AimMath.wrap(laneYaw)) + " deg.", ChatFormatting.GREEN);
     }
@@ -196,6 +211,8 @@ public class Mining implements Macro {
 
     /** Drops any half-finished loot / stuck history after an interruption. */
     private void resumeFresh() {
+        camera.reset();
+        lastFrameNanos = 0;
         if (loot != null) loot.reset();
         targetChest = null;
         posHistory.clear();
@@ -235,8 +252,9 @@ public class Mining implements Macro {
         sweep.step(TICK_SEC);
         double yawC   = laneYaw + steerLane(p);
         double pitchC = Humanizer.clamp(readSlider(w_pitchCenter, -4.4) + pitchDrift, -40, 25);
-        double sweepYaw   = yawC + sweep.yawOffset();
-        double sweepPitch = pitchC + sweep.pitchOffset();
+        // The camera runs a little behind its goal (see SWEEP_LEAD_SEC), so aim at where the sweep will be.
+        double sweepYaw   = yawC + sweep.yawOffsetAhead(SWEEP_LEAD_SEC);
+        double sweepPitch = pitchC + sweep.pitchOffsetAhead(SWEEP_LEAD_SEC);
 
         // ── Chests ───────────────────────────────────────────────────────────
         List<BlockPos> chests = findChests(p, lv, now);
@@ -251,7 +269,7 @@ public class Mining implements Macro {
         }
 
         // ── Camera ───────────────────────────────────────────────────────────
-        double desYaw = sweepYaw, desPitch = sweepPitch, alpha = 1.0;
+        double desYaw = sweepYaw, desPitch = sweepPitch, tau = SWEEP_TAU;
         if (loot.looting() && targetChest != null) {
             Vec3 eye = p.getEyePosition();
             Vec3 aim = Vec3.atCenterOf(targetChest).add(0, -0.05, 0).add(aimOffset);
@@ -261,14 +279,14 @@ public class Mining implements Macro {
             double wobble = loot.wantUse() ? 0.0 : LOOT_WOBBLE;
             desYaw   = AimMath.yawTo(dx, dz)        + wobble * sweep.yawOffset();
             desPitch = AimMath.pitchTo(dx, dy, dz)  + wobble * sweep.pitchOffset();
-            alpha = AIM_ALPHA * (0.9 + 0.2 * rnd.nextDouble());
+            tau = alphaToTau(AIM_ALPHA * (0.9 + 0.2 * rnd.nextDouble()));
             smoothTicks = 6;
             smoothAlpha = RETURN_ALPHA;
         } else if (smoothTicks > 0) {
-            alpha = smoothAlpha;
+            tau = alphaToTau(smoothAlpha);
             smoothTicks--;
         }
-        rotate(p, mc.options, desYaw, desPitch, alpha);
+        camera.setTarget(desYaw, desPitch, tau, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
 
         // ── Keys ─────────────────────────────────────────────────────────────
         Options o = mc.options;
@@ -427,28 +445,40 @@ public class Mining implements Macro {
 
     // ── Rotation ──────────────────────────────────────────────────────────────
 
+    /** The old "fraction of the remaining angle per tick" settings expressed as a spring time constant. */
+    private static double alphaToTau(double alpha) {
+        double a = Humanizer.clamp(alpha, 0.01, 0.99);
+        return -CameraFilter.TICK_SEC / Math.log(1.0 - a);
+    }
+
     /**
-     * Moves the view toward (yaw, pitch) by {@code alpha} of the remaining angle, in whole mouse counts,
-     * updating the previous-rotation fields exactly as Entity#turn does so the view follows at once.
+     * Runs once per RENDERED frame (see {@code AbsentClient}). Moves the view a little toward the camera
+     * filter's goal, in whole mouse counts, and updates the previous-rotation fields exactly as
+     * {@code Entity#turn} does so the view follows at once. Doing this every frame instead of once per
+     * tick is what makes the motion continuous.
      */
-    private void rotate(LocalPlayer p, Options o, double desYaw, double desPitch, double alpha) {
+    public void frame() {
+        Minecraft mc = Minecraft.getInstance();
+        LocalPlayer p = mc.player;
+        long nowN = System.nanoTime();
+        if (p == null || paused || finished || mc.gui.screen() != null) { lastFrameNanos = 0; return; }
+        if (lastFrameNanos == 0) { lastFrameNanos = nowN; return; }
+        double dt = (nowN - lastFrameNanos) * 1e-9;
+        lastFrameNanos = nowN;
+
+        Options o = mc.options;
+        double step = (readToggle(w_mouseStep, true) && !o.smoothCamera)
+                ? AimMath.mouseStepDeg(o.sensitivity().get()) : 0.0;
+
         double curYaw = p.getYRot(), curPitch = p.getXRot();
-        double dYaw   = AimMath.wrap(desYaw - curYaw) * alpha;
-        double dPitch = (desPitch - curPitch) * alpha;
-        dYaw   = Humanizer.clamp(dYaw,   -MAX_TURN_PER_TICK, MAX_TURN_PER_TICK);
-        dPitch = Humanizer.clamp(dPitch, -MAX_TURN_PER_TICK, MAX_TURN_PER_TICK);
+        camera.frame(nowN * 1e-9, dt, curYaw, curPitch, step);
 
-        if (readToggle(w_mouseStep, true) && !o.smoothCamera) {
-            double step = AimMath.mouseStepDeg(o.sensitivity().get());
-            dYaw   = AimMath.quantize(dYaw, step);
-            dPitch = AimMath.quantize(dPitch, step);
-        }
-
-        float newPitch = (float) Humanizer.clamp(curPitch + dPitch, -90.0, 90.0);
+        float newPitch = (float) Humanizer.clamp(curPitch + camera.dPitch, -90.0, 90.0);
         float appliedPitch = newPitch - (float) curPitch;
-        p.setYRot((float) (curYaw + dYaw));
+        if (Math.abs(appliedPitch - camera.dPitch) > 1e-4) camera.clearPitchState();
+        p.setYRot((float) (curYaw + camera.dYaw));
         p.setXRot(newPitch);
-        p.yRotO += (float) dYaw;
+        p.yRotO += (float) camera.dYaw;
         p.xRotO = (float) Humanizer.clamp(p.xRotO + appliedPitch, -90.0, 90.0);
     }
 

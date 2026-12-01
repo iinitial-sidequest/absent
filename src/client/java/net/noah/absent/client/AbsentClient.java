@@ -8,6 +8,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
@@ -91,6 +92,12 @@ public class AbsentClient implements ClientModInitializer {
 			if (activeFarming != null && activeFarming.isMousematSequenceActive()) {
 				activeFarming.tickMousematIfActive();
 			}
+		});
+
+		// Camera motion runs every rendered frame (not every 20 Hz tick) so it is continuous like a real mouse.
+		LevelRenderEvents.BEFORE_GIZMOS.register(context -> {
+			Mining mining = Mining.getActive();
+			if (mining != null && MacroManager.isRunning()) mining.frame();
 		});
 	}
 
