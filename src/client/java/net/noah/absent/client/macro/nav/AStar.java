@@ -45,13 +45,25 @@ public final class AStar {
 
     private static final int[][] DIRS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
 
+    /** Pass as {@code gy} when the goal can be on any level. */
+    public static final int ANY_Y = Integer.MIN_VALUE;
+
     public static Result find(NavWorld w, int sx, int sy, int sz, int gx, int gz,
+                              boolean allowJumps, Bounds bounds, int maxNodes) {
+        return find(w, sx, sy, sz, gx, gz, ANY_Y, allowJumps, bounds, maxNodes);
+    }
+
+    /**
+     * Same, but the goal must be on level {@code gy} (the level the dig works at), so a route that dropped
+     * into a pit climbs back out instead of stopping at the bottom.
+     */
+    public static Result find(NavWorld w, int sx, int sy, int sz, int gx, int gz, int gy,
                               boolean allowJumps, Bounds bounds, int maxNodes) {
         Map<Long, Node> nodes = new HashMap<>();
         PriorityQueue<Node> open = new PriorityQueue<>((a, b) -> a.f != b.f ? Double.compare(a.f, b.f) : Double.compare(a.h, b.h));
 
         Node start = new Node(sx, sy, sz);
-        start.h = heuristic(sx, sz, gx, gz);
+        start.h = heuristic(sx, sz, gx, gz) + vertical(sy, gy);
         start.f = start.h;
         nodes.put(BlockPos.asLong(sx, sy, sz), start);
         open.add(start);
@@ -66,7 +78,7 @@ public final class AStar {
             n.closed = true;
             expanded++;
 
-            if (Math.abs(n.x - gx) <= 1 && Math.abs(n.z - gz) <= 1) { goal = n; break; }
+            if (Math.abs(n.x - gx) <= 1 && Math.abs(n.z - gz) <= 1 && (gy == ANY_Y || n.y == gy)) { goal = n; break; }
             if (n.h < best.h) best = n;
 
             for (int[] d : DIRS) {
@@ -77,7 +89,7 @@ public final class AStar {
                     int tx = n.x + dx, tz = n.z + dz;
                     double c = w.standingCost(tx, n.y, tz);
                     if (c != NavCosts.INF && bounds.ok(tx, n.y, tz))
-                        relax(nodes, open, n, tx, n.y, tz, NavCosts.SPRINT + c, MoveType.TRAVERSE, gx, gz);
+                        relax(nodes, open, n, tx, n.y, tz, NavCosts.SPRINT + c, MoveType.TRAVERSE, gx, gz, gy);
                 }
 
                 // ASCEND
@@ -88,7 +100,7 @@ public final class AStar {
                     if (head != NavCosts.INF && c != NavCosts.INF && bounds.ok(tx, ty, tz))
                         relax(nodes, open, n, tx, ty, tz,
                                 Math.max(NavCosts.WALK, NavCosts.JUMP_ONE) + NavCosts.JUMP_PENALTY + head + c,
-                                MoveType.ASCEND, gx, gz);
+                                MoveType.ASCEND, gx, gz, gy);
                 }
 
                 // DESCEND
@@ -102,12 +114,12 @@ public final class AStar {
                         if (land != NavCosts.INF && bounds.ok(hx, ty, hz))
                             relax(nodes, open, n, hx, ty, hz,
                                     NavCosts.WALK_OFF + Math.max(NavCosts.FALL[fall], NavCosts.CENTER_AFTER_FALL) + pass + land,
-                                    MoveType.DESCEND, gx, gz);
+                                    MoveType.DESCEND, gx, gz, gy);
                     }
                 }
 
                 // PARKOUR
-                if (allowJumps) parkour(w, nodes, open, n, dx, dz, bounds, gx, gz);
+                if (allowJumps) parkour(w, nodes, open, n, dx, dz, bounds, gx, gz, gy);
             }
 
             // DIAGONAL
@@ -119,7 +131,7 @@ public final class AStar {
                 if (!w.bodyFree(fx, n.y, fz) || !w.bodyFree(rx, n.y, rz)) continue;
                 int tx = n.x + dx, tz = n.z + dz;
                 if (!w.standable(tx, n.y, tz) || !bounds.ok(tx, n.y, tz)) continue;
-                relax(nodes, open, n, tx, n.y, tz, NavCosts.SPRINT * Math.sqrt(2) + 0.001, MoveType.DIAGONAL, gx, gz);
+                relax(nodes, open, n, tx, n.y, tz, NavCosts.SPRINT * Math.sqrt(2) + 0.001, MoveType.DIAGONAL, gx, gz, gy);
             }
         }
 
@@ -137,7 +149,7 @@ public final class AStar {
     }
 
     private static void parkour(NavWorld w, Map<Long, Node> nodes, PriorityQueue<Node> open, Node n,
-                                int dx, int dz, Bounds bounds, int gx, int gz) {
+                                int dx, int dz, Bounds bounds, int gx, int gz, int gy) {
         // the start needs room to jump
         if (!w.passable(n.x, n.y + 2, n.z)) return;
         boolean runUp = n.parent != null && n.parent.y == n.y && n.parent.x == n.x - dx && n.parent.z == n.z - dz;
@@ -158,18 +170,18 @@ public final class AStar {
             if (!w.standable(tx, n.y, tz) || !w.passable(tx, n.y + 2, tz) || !bounds.ok(tx, n.y, tz)) continue;
             double cost = NavCosts.JUMP_PENALTY + NavCosts.SPRINT * (gap + 1)
                     + (gap == 1 ? NavCosts.PARKOUR_RISK_1 : NavCosts.PARKOUR_RISK_2);
-            relax(nodes, open, n, tx, n.y, tz, cost, MoveType.PARKOUR, gx, gz);
+            relax(nodes, open, n, tx, n.y, tz, cost, MoveType.PARKOUR, gx, gz, gy);
         }
     }
 
     private static void relax(Map<Long, Node> nodes, PriorityQueue<Node> open, Node from,
-                              int x, int y, int z, double cost, MoveType move, int gx, int gz) {
+                              int x, int y, int z, double cost, MoveType move, int gx, int gz, int gy) {
         long key = BlockPos.asLong(x, y, z);
         Node t = nodes.get(key);
         double g = from.g + cost;
         if (t == null) {
             t = new Node(x, y, z);
-            t.h = heuristic(x, z, gx, gz);
+            t.h = heuristic(x, z, gx, gz) + vertical(y, gy);
             nodes.put(key, t);
         } else if (t.closed || g >= t.g) {
             return;
@@ -179,6 +191,11 @@ public final class AStar {
         t.parent = from;
         t.move = move;
         open.add(t);
+    }
+
+    /** Levels still to climb or drop to reach the goal level, priced like a jump up (cheap, so it stays admissible). */
+    private static double vertical(int y, int gy) {
+        return gy == ANY_Y ? 0 : Math.abs(y - gy) * NavCosts.JUMP_ONE;
     }
 
     /** Baritone's goal heuristic: straight and diagonal distance, times ticks per block. */
