@@ -27,6 +27,7 @@ import net.noah.absent.client.macro.mining.LaneKeeper;
 import net.noah.absent.client.macro.mining.LootSequencer;
 import net.noah.absent.client.macro.mining.SweepModel;
 import net.noah.absent.client.macro.nav.AStar;
+import net.noah.absent.client.macro.nav.JumpProfile;
 import net.noah.absent.client.macro.nav.NavWorld;
 import net.noah.absent.client.macro.nav.PathExecutor;
 import net.minecraft.util.Mth;
@@ -164,6 +165,10 @@ public class Mining implements Macro {
     private double hopFromX, hopFromZ;
     private double hopYaw, hopPitch;
     private long lastAirMs, offLevelSince;
+    /** After getting past an obstacle: until then, steer hard back onto the lane line instead of drifting slowly. */
+    private long recoverUntil;
+    private static final long RECOVER_MS = 8000;
+    private static final double RECOVER_LOOKAHEAD = 3.0, RECOVER_MAX_STEER = 40.0;
 
     private long t0Nanos;
     private long tickNo;
@@ -224,6 +229,7 @@ public class Mining implements Macro {
         navTriggerAt = navResumeAt = -1;
         hopPhase = 0;
         hopDisabledUntil = 0;
+        recoverUntil = 0;
         lastAirMs = 0;
         offLevelSince = -1;
         clearBlock = null;
@@ -361,7 +367,7 @@ public class Mining implements Macro {
         if (exec != null) { walkRoute(p, lv, mc, now, trouble || belowLevel); return; }
         if (now < navResumeAt) { refocus(p, mc); return; }
 
-        double steer = steerLane(p);
+        double steer = steerLane(p, now);
         sweep.step(TICK_SEC);
 
         double yawC   = laneYaw + steer;
@@ -460,7 +466,8 @@ public class Mining implements Macro {
             return Math.abs(lat) <= maxLat && ax >= along - 3 && ax <= goalAlong + 4
                     && y >= Math.min(sy, goalY) - NAV_DEPTH && y <= Math.max(sy, goalY) + 3;
         };
-        AStar.Result res = AStar.find(new NavWorld(lv), sx, sy, sz, gx, gz, goalY, readToggle(w_jump, true), bounds, 9000);
+        AStar.Result res = AStar.find(new NavWorld(lv), sx, sy, sz, gx, gz, goalY, JumpProfile.of(p),   // Jump Boost: climbs higher, falls further
+                readToggle(w_jump, true), bounds, 9000);
         if (res == null || res.steps().size() < 2) {
             fail("No way around the obstacle ahead.");
             return false;
@@ -476,7 +483,6 @@ public class Mining implements Macro {
      */
     private void walkRoute(LocalPlayer p, ClientLevel lv, Minecraft mc, long now, boolean trouble) {
         Options o = mc.options;
-        releaseKey(o.keyShift);
         releaseKey(o.keyUse);
         releaseKey(o.keyLeft);
         releaseKey(o.keyRight);
@@ -493,6 +499,8 @@ public class Mining implements Macro {
             if (st == PathExecutor.Status.DONE && !trouble) {
                 navReplans = 0;
                 navResumeAt = now + 250 + rnd.nextInt(200);        // look back at the target before digging
+                recoverUntil = now + RECOVER_MS;                   // then dig back onto the lane
+                laneKeeper.reset();
             } else if (navReplans < 4) {
                 navReplans++;
                 startRoute(p, lv, now);                            // trouble remains or the route was lost: plan again
@@ -502,6 +510,7 @@ public class Mining implements Macro {
             return;
         }
 
+        setKey(o.keyShift, exec.sneak);
         setKey(o.keyUp, exec.forward);
         setKey(o.keySprint, exec.sprint);
         setKey(o.keyJump, exec.jump);
@@ -620,6 +629,8 @@ public class Mining implements Macro {
             if (moved > 2.0) {
                 cancelHop();
                 navResumeAt = now + 150 + rnd.nextInt(150);          // look back along the lane, then dig on
+                recoverUntil = now + RECOVER_MS;
+                laneKeeper.reset();
                 smoothTicks = 5;
                 smoothTau = RETURN_TAU;
             } else if (now - hopPhaseAt > 1200) {                    // nothing happened: use the walking route instead
@@ -755,12 +766,23 @@ public class Mining implements Macro {
      * the view aims at a point ahead on the line, and the strafe taps are nudged back toward it).
      * Also lets the pitch centre wander slowly.
      */
-    private double steerLane(LocalPlayer p) {
+    private double steerLane(LocalPlayer p, long now) {
         double[] right = AimMath.laneRight(laneYaw);
         double cross = (p.getX() - startX) * right[0] + (p.getZ() - startZ) * right[1]
                 - planner.offset();   // + = right of the planned line (the lane, or the detour around trouble)
         pitchDrift = Humanizer.ouStep(rnd, pitchDrift, 0, 0.005, 2.0);
-        return laneKeeper.step(cross, rnd);
+        double steer = laneKeeper.step(cross, rnd);
+        // Just past an obstacle the player is usually off the lane. The gentle lane keeper (9 deg max) would take
+        // dozens of blocks to rejoin it, so aim at a point close on the line, up to 40 deg, until back within ~0.6 blocks.
+        if (now < recoverUntil) {
+            if (Math.abs(cross) > 0.6) {
+                steer = Humanizer.clamp(-Math.toDegrees(Math.atan2(cross, RECOVER_LOOKAHEAD)),
+                        -RECOVER_MAX_STEER, RECOVER_MAX_STEER);
+            } else {
+                recoverUntil = 0;
+            }
+        }
+        return steer;
     }
 
     // ── Chests ────────────────────────────────────────────────────────────────

@@ -16,6 +16,11 @@ public final class NavCosts {
     /** Ticks to fall 1, 2, 3 blocks (index = blocks). */
     public static final double[] FALL = {0, 5.614727, 7.7880826, 9.468678};
 
+    /** Ticks to fall {@code n} blocks; beyond the table each extra block costs about 1.7 ticks. */
+    public static double fall(int n) {
+        return n < FALL.length ? FALL[n] : FALL[FALL.length - 1] + (n - (FALL.length - 1)) * 1.7;
+    }
+
     /** Time to dig through one block, plus Baritone's tie-breaker so it prefers not to dig when it can walk. */
     public static final double BREAK = 20.0;
     public static final double BREAK_PENALTY = 2.0;

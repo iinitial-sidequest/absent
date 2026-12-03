@@ -59,6 +59,12 @@ public final class AStar {
      */
     public static Result find(NavWorld w, int sx, int sy, int sz, int gx, int gz, int gy,
                               boolean allowJumps, Bounds bounds, int maxNodes) {
+        return find(w, sx, sy, sz, gx, gz, gy, JumpProfile.PLAIN, allowJumps, bounds, maxNodes);
+    }
+
+    /** Same, with what the player can jump and fall right now (Jump Boost raises both). */
+    public static Result find(NavWorld w, int sx, int sy, int sz, int gx, int gz, int gy, JumpProfile jp,
+                              boolean allowJumps, Bounds bounds, int maxNodes) {
         Map<Long, Node> nodes = new HashMap<>();
         PriorityQueue<Node> open = new PriorityQueue<>((a, b) -> a.f != b.f ? Double.compare(a.f, b.f) : Double.compare(a.h, b.h));
 
@@ -94,26 +100,32 @@ public final class AStar {
 
                 // ASCEND
                 if (allowJumps) {
-                    int tx = n.x + dx, tz = n.z + dz, ty = n.y + 1;
-                    double head = w.breakCost(n.x, n.y + 2, n.z);
-                    double c = w.standingCost(tx, ty, tz);
-                    if (head != NavCosts.INF && c != NavCosts.INF && bounds.ok(tx, ty, tz))
-                        relax(nodes, open, n, tx, ty, tz,
-                                Math.max(NavCosts.WALK, NavCosts.JUMP_ONE) + NavCosts.JUMP_PENALTY + head + c,
-                                MoveType.ASCEND, gx, gz, gy);
+                    int tx = n.x + dx, tz = n.z + dz;
+                    double head = 0;
+                    for (int rise = 1; rise <= jp.maxRise(); rise++) {
+                        head += w.breakCost(n.x, n.y + 1 + rise, n.z);       // room over the start to jump that high
+                        if (head == NavCosts.INF) break;
+                        int ty = n.y + rise;
+                        double c = w.standingCost(tx, ty, tz);
+                        if (c != NavCosts.INF && bounds.ok(tx, ty, tz))
+                            relax(nodes, open, n, tx, ty, tz,
+                                    Math.max(NavCosts.WALK, NavCosts.JUMP_ONE) + NavCosts.JUMP_PENALTY
+                                            + (rise - 1) * 2.0 + head + c,
+                                    MoveType.ASCEND, gx, gz, gy);
+                    }
                 }
 
                 // DESCEND
                 {
                     int hx = n.x + dx, hz = n.z + dz;
                     double pass = w.passingCost(hx, n.y, hz);
-                    int fall = pass == NavCosts.INF ? -1 : w.fallDistance(hx, n.y, hz);
+                    int fall = pass == NavCosts.INF ? -1 : w.fallDistance(hx, n.y, hz, jp.maxFall());
                     if (fall >= 1) {
                         int ty = n.y - fall;
                         double land = fall == 1 ? w.standingCost(hx, ty, hz) : (w.standable(hx, ty, hz) ? 0 : NavCosts.INF);
                         if (land != NavCosts.INF && bounds.ok(hx, ty, hz))
                             relax(nodes, open, n, hx, ty, hz,
-                                    NavCosts.WALK_OFF + Math.max(NavCosts.FALL[fall], NavCosts.CENTER_AFTER_FALL) + pass + land,
+                                    NavCosts.WALK_OFF + Math.max(NavCosts.fall(fall), NavCosts.CENTER_AFTER_FALL) + pass + land,
                                     MoveType.DESCEND, gx, gz, gy);
                     }
                 }
