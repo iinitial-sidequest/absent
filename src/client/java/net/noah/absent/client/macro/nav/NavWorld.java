@@ -92,8 +92,11 @@ public final class NavWorld {
      * Blocks fallen when stepping into the column at (x, y, z) (0 = there is a floor right here),
      * or -1 when the fall is too long or lands somewhere harmful. At most 3 blocks.
      */
-    public int fallDistance(int x, int y, int z) {
-        for (int d = 0; d <= 3; d++) {
+    public int fallDistance(int x, int y, int z) { return fallDistance(x, y, z, 3); }
+
+    /** Same, for a fall of up to {@code maxFall} blocks (more with Jump Boost). */
+    public int fallDistance(int x, int y, int z, int maxFall) {
+        for (int d = 0; d <= maxFall; d++) {
             int cy = y - d;
             if (!passable(x, cy, z)) return -1;
             if (floorOk(x, cy - 1, z)) return d;

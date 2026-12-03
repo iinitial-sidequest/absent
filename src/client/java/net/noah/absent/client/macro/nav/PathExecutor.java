@@ -34,6 +34,8 @@ public final class PathExecutor {
 
     // ── Outputs for this tick ─────────────────────────────────────────────────
     public boolean forward, sprint, jump, attack;
+    /** Crouch while an edge is next to the player or the next block, so the walk cannot slip off it. */
+    public boolean sneak;
     public double lookYaw, lookPitch, lookTau = 0.05;
     public String failReason = "";
 
@@ -56,7 +58,7 @@ public final class PathExecutor {
     public int remaining() { return path.size() - 1 - idx; }
 
     public Status tick(LocalPlayer p, ClientLevel lv, long now) {
-        forward = sprint = jump = attack = false;
+        forward = sprint = jump = attack = sneak = false;
         int last = path.size() - 1;
         if (last < 1) return Status.DONE;
 
@@ -105,31 +107,37 @@ public final class PathExecutor {
         // ── where to look ────────────────────────────────────────────────────
         MoveType mt = to.move();
         boolean flat = mt == MoveType.TRAVERSE || mt == MoveType.DIAGONAL;
+        // The player walks where the view points, so the view must follow the route, not a far-off spot: staring at
+        // a distant target cuts corners and walks off ledges. Near an edge it looks at the very next block, and it
+        // keeps a level gaze (like the recording) instead of staring at the ground.
+        boolean edge = edgeNear(w, bx, by, bz, to);
         double ax, ay, az;
         double minPitch, maxPitch;
         if (flat) {
             int k = idx + 1;
-            while (k < last && k < idx + 3) {
+            while (!edge && k < last && k < idx + 2) {
                 MoveType nm = path.get(k + 1).move();
                 if (nm == MoveType.TRAVERSE || nm == MoveType.DIAGONAL) k++; else break;
             }
             Step c = path.get(k);
-            ax = c.x() + 0.5 + jx; ay = c.y(); az = c.z() + 0.5 + jz;
-            minPitch = 8; maxPitch = 30;
+            double j = edge ? 0 : 1;
+            ax = c.x() + 0.5 + jx * j; ay = c.y() + 1.6; az = c.z() + 0.5 + jz * j;
+            minPitch = -6; maxPitch = 8;
         } else if (mt == MoveType.DESCEND) {
             ax = from.x() + 0.5 + (to.x() - from.x()) * 1.5;
             az = from.z() + 0.5 + (to.z() - from.z()) * 1.5;
-            ay = to.y();
-            minPitch = 12; maxPitch = 40;
+            ay = to.y() + 1.6;
+            minPitch = 0; maxPitch = 14;
         } else {
-            ax = to.x() + 0.5 + jx * 0.5; ay = to.y(); az = to.z() + 0.5 + jz * 0.5;
-            minPitch = 12; maxPitch = 40;
+            ax = to.x() + 0.5 + jx * 0.5; ay = to.y() + 1.6; az = to.z() + 0.5 + jz * 0.5;
+            minPitch = -10; maxPitch = 10;
         }
         aimAt(p, eye, ax, ay, az, minPitch, maxPitch);
 
         // ── inputs ───────────────────────────────────────────────────────────
         double yawErr = Math.abs(AimMath.wrap(lookYaw - p.getYRot()));
-        forward = yawErr < (mt == MoveType.PARKOUR ? 15 : 50);
+        sneak = edge && mt != MoveType.DESCEND && mt != MoveType.PARKOUR;
+        forward = yawErr < (mt == MoveType.PARKOUR ? 15 : edge ? 20 : 50);
         // The recorded player almost never sprints (0.2% of ticks); only a parkour jump needs it.
         sprint = forward && mt == MoveType.PARKOUR && yawErr < 25 && !p.isInWater();
 
@@ -155,6 +163,23 @@ public final class PathExecutor {
 
     // ── helpers ───────────────────────────────────────────────────────────────
 
+    /**
+     * True when a hole (a column with nothing to stand on) touches the player's block or the next block, on the
+     * level they are walking at. There the walk crouches, which cannot slip off an edge.
+     */
+    private static boolean edgeNear(NavWorld w, int bx, int by, int bz, Step to) {
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (hole(w, bx + dx, by, bz + dz) || hole(w, to.x() + dx, to.y(), to.z() + dz)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hole(NavWorld w, int x, int y, int z) {
+        return w.passable(x, y, z) && w.passable(x, y + 1, z) && !w.floorOk(x, y - 1, z);
+    }
+
     private Status fail(String why) { failReason = why; return Status.FAILED; }
 
     private static boolean reached(Step s, int bx, int by, int bz, double py, boolean ground) {
@@ -169,7 +194,15 @@ public final class PathExecutor {
     /** Blocks that must be cleared to make this step, in the order a player digs them (head height first). */
     private static int[][] digCells(Step from, Step to) {
         return switch (to.move()) {
-            case ASCEND -> new int[][]{{from.x(), from.y() + 2, from.z()}, {to.x(), to.y() + 1, to.z()}, {to.x(), to.y(), to.z()}};
+            case ASCEND -> {
+                // headroom over the start for the whole climb (a Jump Boost climb is more than one block), then the target
+                int rise = Math.max(1, to.y() - from.y());
+                int[][] cells = new int[rise + 2][];
+                for (int r = 0; r < rise; r++) cells[r] = new int[]{from.x(), from.y() + 2 + r, from.z()};
+                cells[rise] = new int[]{to.x(), to.y() + 1, to.z()};
+                cells[rise + 1] = new int[]{to.x(), to.y(), to.z()};
+                yield cells;
+            }
             case DESCEND -> new int[][]{{to.x(), from.y() + 1, to.z()}, {to.x(), from.y(), to.z()}};
             case TRAVERSE -> new int[][]{{to.x(), to.y() + 1, to.z()}, {to.x(), to.y(), to.z()}};
             default -> new int[0][];
