@@ -146,6 +146,24 @@ public class Mining implements Macro {
     private long navTriggerAt = -1, navResumeAt = -1;
     /** How far along the lane (blocks) a route aims, so it comes back to the lane after the trouble. */
     private static final double NAV_GOAL_AHEAD = 10.0;
+    /** The recording drops 3-8 blocks into pits and climbs back to the working level; plan within this range. */
+    private static final int NAV_DEPTH = 12;
+    /** Off the working level this long (s) without getting back is a real failure. */
+    private static final long OFF_LEVEL_FAIL_MS = 25_000;
+    /** More than this far below the working level is not a pit but a different place (warp, void). */
+    private static final double OFF_LEVEL_MAX_DROP = 30;
+    /** Damage this soon after being in the air is the fall, not a mob. */
+    private static final long FALL_HURT_GRACE_MS = 2000;
+
+    // Aspect of the End hop over a gap: how the recording crosses open space along the lane (about 8 blocks).
+    private static final int HOP_MAX = 8, HOP_MIN = 3;
+    private static final long HOP_AIM_TIMEOUT_MS = 1500, HOP_COOLDOWN_MS = 30_000;
+    private int hopPhase;                 // 0 none, 1 aiming, 2 fired
+    private int hopSlot, hopPrevSlot;
+    private long hopPhaseAt, hopDisabledUntil;
+    private double hopFromX, hopFromZ;
+    private double hopYaw, hopPitch;
+    private long lastAirMs, offLevelSince;
 
     private long t0Nanos;
     private long tickNo;
@@ -204,6 +222,10 @@ public class Mining implements Macro {
         exec = null;
         navReplans = 0;
         navTriggerAt = navResumeAt = -1;
+        hopPhase = 0;
+        hopDisabledUntil = 0;
+        lastAirMs = 0;
+        offLevelSince = -1;
         clearBlock = null;
         clearCooldownUntil = 0;
         clearFails = 0;
@@ -236,6 +258,7 @@ public class Mining implements Macro {
 
     @Override
     public void stop() {
+        cancelHop();
         releaseAllKeys();
         if (active == this) active = null;
         if (!finished) {
@@ -270,6 +293,7 @@ public class Mining implements Macro {
         if (loot != null) loot.reset();
         targetChest = null;
         exec = null;
+        cancelHop();
         navTriggerAt = navResumeAt = -1;
         clearBlock = null;
         recentPos.clear();
@@ -319,15 +343,22 @@ public class Mining implements Macro {
 
         // ── Trouble ahead (a drop, a gap, lava, bedrock): stop digging and path-find round it ──
         boolean trouble = readToggle(w_avoid, true) && planner.troubleAhead();
+        // Fell below the working level (a pit, a cave, a walked-off edge): get back up to it, like the recording does.
+        boolean belowLevel = p.onGround() && startY - p.getY() >= 1.5;
+        if (hopPhase != 0) { runHop(p, lv, mc, now); return; }
         if (exec == null) {
-            if (trouble) {
+            if (trouble || belowLevel) {
                 if (navTriggerAt < 0) navTriggerAt = now + 150 + rnd.nextInt(200);   // a human takes a moment to react
-                else if (now >= navTriggerAt) { navTriggerAt = -1; navReplans = 0; if (!startRoute(p, lv, now)) return; }
+                else if (now >= navTriggerAt) {
+                    navTriggerAt = -1; navReplans = 0;
+                    if (trouble && !belowLevel && startHop(p, lv, now)) return;
+                    if (!startRoute(p, lv, now)) return;
+                }
             } else {
                 navTriggerAt = -1;
             }
         }
-        if (exec != null) { walkRoute(p, lv, mc, now, trouble); return; }
+        if (exec != null) { walkRoute(p, lv, mc, now, trouble || belowLevel); return; }
         if (now < navResumeAt) { refocus(p, mc); return; }
 
         double steer = steerLane(p);
@@ -416,6 +447,7 @@ public class Mining implements Macro {
      */
     private boolean startRoute(LocalPlayer p, ClientLevel lv, long now) {
         int sx = Mth.floor(p.getX()), sy = Mth.floor(p.getY() + 0.01), sz = Mth.floor(p.getZ());
+        int goalY = Mth.floor(startY + 0.01);               // the level the dig works at
         double[] f = AimMath.laneForward(laneYaw), r = AimMath.laneRight(laneYaw);
         double along = (p.getX() - startX) * f[0] + (p.getZ() - startZ) * f[1];
         double goalAlong = along + NAV_GOAL_AHEAD;
@@ -425,9 +457,10 @@ public class Mining implements Macro {
         AStar.Bounds bounds = (x, y, z) -> {
             double ax = (x + 0.5 - startX) * f[0] + (z + 0.5 - startZ) * f[1];
             double lat = (x + 0.5 - startX) * r[0] + (z + 0.5 - startZ) * r[1];
-            return Math.abs(lat) <= maxLat && ax >= along - 3 && ax <= goalAlong + 4 && y >= sy - 4 && y <= sy + 3;
+            return Math.abs(lat) <= maxLat && ax >= along - 3 && ax <= goalAlong + 4
+                    && y >= Math.min(sy, goalY) - NAV_DEPTH && y <= Math.max(sy, goalY) + 3;
         };
-        AStar.Result res = AStar.find(new NavWorld(lv), sx, sy, sz, gx, gz, readToggle(w_jump, true), bounds, 6000);
+        AStar.Result res = AStar.find(new NavWorld(lv), sx, sy, sz, gx, gz, goalY, readToggle(w_jump, true), bounds, 9000);
         if (res == null || res.steps().size() < 2) {
             fail("No way around the obstacle ahead.");
             return false;
@@ -493,6 +526,120 @@ public class Mining implements Macro {
         camera.setTarget(laneYaw, pitchC, RETURN_TAU * 1.5, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
     }
 
+    // ── Aspect of the End hop ─────────────────────────────────────────────────
+
+    /** Hotbar slot holding an Aspect of the End, or -1. */
+    private int findTeleportSlot(LocalPlayer p) {
+        var inv = p.getInventory();
+        for (int i = 0; i < 9; i++) {
+            var stack = inv.getItem(i);
+            if (!stack.isEmpty() && stack.getHoverName().getString().contains("Aspect of the End")) return i;
+        }
+        return -1;
+    }
+
+    /** Hotbar slot of the pickaxe (the recording digs from slot 0), so a hop can put it back in hand. */
+    private int findPickSlot(LocalPlayer p) {
+        var inv = p.getInventory();
+        for (int i = 0; i < 9; i++) {
+            var stack = inv.getItem(i);
+            if (!stack.isEmpty() && stack.getHoverName().getString().contains("Pickaxe")) return i;
+        }
+        return 0;
+    }
+
+    /**
+     * When something the dig cannot cross lies ahead on the lane and the far side is within teleport range, the
+     * recording crosses with the Aspect of the End (~8 blocks along the lane, not sneaking) and goes straight
+     * back to digging. Looks for the farthest spot along the lane that can be stood on, with a clear line to it
+     * and at least one block on the way that could not be walked.
+     *
+     * @return true when a hop was started
+     */
+    private boolean startHop(LocalPlayer p, ClientLevel lv, long now) {
+        if (now < hopDisabledUntil) return false;
+        int slot = findTeleportSlot(p);
+        if (slot < 0) return false;
+
+        NavWorld w = new NavWorld(lv);
+        double[] f = AimMath.laneForward(laneYaw);
+        int by = Mth.floor(p.getY() + 0.01);
+        Vec3 eye = p.getEyePosition();
+        for (int d = HOP_MAX; d >= HOP_MIN; d--) {
+            int tx = Mth.floor(p.getX() + f[0] * d), tz = Mth.floor(p.getZ() + f[1] * d);
+            for (int dyl = 0; dyl <= 1; dyl++) {
+                int ty = by + dyl;
+                if (!w.standable(tx, ty, tz)) continue;
+                boolean gap = false;
+                for (int k = 1; k < d && !gap; k++) {
+                    int mx = Mth.floor(p.getX() + f[0] * k), mz = Mth.floor(p.getZ() + f[1] * k);
+                    gap = !w.standable(mx, by, mz);
+                }
+                if (!gap) continue;
+                Vec3 land = new Vec3(tx + 0.5, ty + 1.62, tz + 0.5);
+                BlockHitResult hit = lv.clip(new ClipContext(eye, land, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p));
+                if (hit.getType() != HitResult.Type.MISS) continue;
+                hopSlot = slot;
+                hopPrevSlot = findPickSlot(p);
+                hopYaw = laneYaw;
+                hopPitch = Humanizer.clamp(AimMath.pitchTo(land.x - eye.x, land.y - eye.y, land.z - eye.z), -15, 10);
+                hopFromX = p.getX(); hopFromZ = p.getZ();
+                hopPhase = 1;
+                hopPhaseAt = now;
+                p.getInventory().setSelectedSlot(slot);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void runHop(LocalPlayer p, ClientLevel lv, Minecraft mc, long now) {
+        Options o = mc.options;
+        releaseKey(o.keyShift);                    // the recording teleports unsneaked
+        releaseKey(o.keyAttack);
+        releaseKey(o.keyUp);
+        releaseKey(o.keyLeft);
+        releaseKey(o.keyRight);
+        releaseKey(o.keySprint);
+        releaseKey(o.keyJump);
+        camera.setTarget(hopYaw, hopPitch, AIM_TAU * 1.5, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
+
+        double moved = Math.hypot(p.getX() - hopFromX, p.getZ() - hopFromZ);
+        if (hopPhase == 1) {
+            double err = Math.hypot(AimMath.wrap(hopYaw - p.getYRot()), hopPitch - p.getXRot());
+            if (err < 2.5 && now - hopPhaseAt > 200) {
+                setKey(o.keyUse, true);
+                hopPhase = 2;
+                hopPhaseAt = now;
+            } else if (now - hopPhaseAt > HOP_AIM_TIMEOUT_MS) {
+                hopDisabledUntil = now + HOP_COOLDOWN_MS;
+                cancelHop();
+            }
+        } else {
+            if (now - hopPhaseAt >= 100) releaseKey(o.keyUse);       // one click
+            if (moved > 2.0) {
+                cancelHop();
+                navResumeAt = now + 150 + rnd.nextInt(150);          // look back along the lane, then dig on
+                smoothTicks = 5;
+                smoothTau = RETURN_TAU;
+            } else if (now - hopPhaseAt > 1200) {                    // nothing happened: use the walking route instead
+                hopDisabledUntil = now + HOP_COOLDOWN_MS;
+                cancelHop();
+            }
+        }
+    }
+
+    /** Puts the pickaxe back in hand and lets go of the use key. */
+    private void cancelHop() {
+        if (hopPhase == 0) return;
+        hopPhase = 0;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            mc.player.getInventory().setSelectedSlot(hopPrevSlot);
+            releaseKey(mc.options.keyUse);
+        }
+    }
+
     // ── Obstacles ─────────────────────────────────────────────────────────────
 
     /** A solid block that can be broken (not bedrock, not a treasure chest). */
@@ -543,14 +690,23 @@ public class Mining implements Macro {
 
     /** @return false if the macro was stopped. */
     private boolean checkFailsafes(LocalPlayer p, long now) {
-        if (readToggle(w_stopHurt, true) && p.hurtTime > 0) {
+        if (!p.onGround()) lastAirMs = now;
+        if (readToggle(w_stopHurt, true) && p.hurtTime > 0 && now - lastAirMs > FALL_HURT_GRACE_MS) {
             fail("You took damage.");
             return false;
         }
+        // Drops into pits are part of the pattern. Only fail when the level is not recovered, or it is not a pit.
+        double dy = p.getY() - startY;
         double maxY = readSlider(w_maxYChange, 4);
-        if (maxY > 0 && Math.abs(p.getY() - startY) > maxY) {
-            fail("Your Y level changed by more than " + (int) maxY + " blocks.");
+        if (dy < -OFF_LEVEL_MAX_DROP || (maxY > 0 && dy > maxY)) {
+            fail("Your Y level changed by " + (int) Math.abs(dy) + " blocks.");
             return false;
+        }
+        if (Math.abs(dy) >= 1.5) {
+            if (offLevelSince < 0) offLevelSince = now;
+            else if (now - offLevelSince > OFF_LEVEL_FAIL_MS) { fail("Could not get back to the working level."); return false; }
+        } else {
+            offLevelSince = -1;
         }
         double laneLen = readSlider(w_laneLength, 0);
         if (laneLen > 0) {

@@ -130,7 +130,8 @@ public final class PathExecutor {
         // ── inputs ───────────────────────────────────────────────────────────
         double yawErr = Math.abs(AimMath.wrap(lookYaw - p.getYRot()));
         forward = yawErr < (mt == MoveType.PARKOUR ? 15 : 50);
-        sprint = forward && (flat || mt == MoveType.PARKOUR) && yawErr < 25 && !p.isInWater();
+        // The recorded player almost never sprints (0.2% of ticks); only a parkour jump needs it.
+        sprint = forward && mt == MoveType.PARKOUR && yawErr < 25 && !p.isInWater();
 
         double tx = to.x() + 0.5, tz = to.z() + 0.5;
         Vec3 vel = p.getDeltaMovement();
