@@ -12,11 +12,12 @@ import java.util.Random;
  * only an announcement does ({@link Config#fallbackSeenMs} can re-enable the old sighting trigger).
  *
  * Measured behaviour, all in milliseconds:
- *   chest message -> attack released      median 649   (p10 498, p90 846)
+ *   chest message -> attack released      median 480   (p10 400, p90 970)   [lone chest, Forward method]
  *   attack released -> first right-click  median 162   (p10  86, p90 329)
  *   gap to the next chest's click         median 434   (p10 239, p90 1268)
  *   right-click held                      median 117   (p10  99, p90 139)
  *   last click -> attack pressed again    median 240   (p10 147, p90 503)
+ * W/A/D are released with attack and return ~0.1 s after the last click ({@link #wantMove()}).
  * Exactly one click per chest; a click is confirmed ~90 ms later by "CHEST LOCKPICKED".
  *
  * Times are plain milliseconds from any monotonic clock the caller chooses.
@@ -27,7 +28,8 @@ public final class LootSequencer {
 
     /** Timing ranges as (p10, p90) pairs, in ms. The macro maps its settings sliders onto these. */
     public static final class Config {
-        public double reactP10 = 500,  reactP90 = 850;     // message -> release attack
+        public double reactP10 = 400,  reactP90 = 950;     // message -> release attack
+        public double reactMedian = 480;                   // recorded median for a lone chest (skewed: p10 400, p90 970)
         public double clickP10 = 90,   clickP90 = 330;     // release -> first click
         public double resumeP10 = 147, resumeP90 = 503;    // last click -> attack again (median 240)
         public double resumeMedian = 240;
@@ -71,7 +73,7 @@ public final class LootSequencer {
     public void onChestAnnounced(long now) {
         announced++;
         if (phase == Phase.DIG) {
-            if (triggerAt < 0) triggerAt = now + (long) sample(cfg.reactP10, cfg.reactP90);
+            if (triggerAt < 0) triggerAt = now + (long) logNormalMedian(cfg.reactMedian, cfg.reactP10, cfg.reactP90);
         } else {
             emptySince = -1;              // more chests are coming: stay in LOOT
         }
@@ -194,6 +196,12 @@ public final class LootSequencer {
     public Phase phase()          { return phase; }
     public boolean wantAttack()   { return attack; }
     public boolean wantUse()      { return use; }
+
+    /**
+     * Whether the W / A / D keys may be held. In the recording they are let go when attack is released
+     * and come back about 0.1 s after the last click, so the player barely moves while looting.
+     */
+    public boolean wantMove()     { return phase == Phase.DIG || emptySince >= 0; }
     public boolean clickedNow()   { return clickedThisTick; }
     public boolean looting()      { return phase == Phase.LOOT; }
     public int announcedCount()   { return announced; }

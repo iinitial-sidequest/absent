@@ -5,8 +5,8 @@ import net.minecraft.network.chat.Component;
 import net.noah.absent.client.ConfigManager;
 import net.noah.absent.client.category.Category;
 import net.noah.absent.client.macro.Farming;
-import net.noah.absent.client.macro.Mining;
 import net.noah.absent.client.macro.MacroManager;
+import net.noah.absent.client.macro.MacroRegistry;
 
 import java.util.*;
 import java.util.function.Supplier;
@@ -19,6 +19,7 @@ public class WidgetManager {
      * The player's own farms, in creation order.  Starts EMPTY — nothing is built in.
      * (Kept under the old name because commands and tab-completion read it; each
      * entry is a farm name, which is also the key for that farm's widgets and config.)
+     * The Choose Macro menu lists these under Farming.
      */
     public static final List<String> CROPS = new ArrayList<>();
 
@@ -26,16 +27,8 @@ public class WidgetManager {
     private static final int MAX_NAME_LEN = 32;
 
     /**
-     * The options shown by the farm dropdown.  DropdownWidget keeps a reference to this
-     * list (it does not copy it), so mutating it in place updates the open dropdown.
-     * Empty until the player creates a farm; once one exists it is "None" + the farms.
-     */
-    private static final List<String> FARM_OPTIONS = new ArrayList<>();
-
-    /**
-     * All macro-selector dropdowns, in registration order.
-     * Used by {@link #resetOtherSelectors} to keep only one selection active
-     * at a time across all macro types.
+     * Legacy list of macro-selector dropdowns. Macros are now chosen in the Choose Macro menu
+     * (see {@link MacroRegistry}), so this stays empty; it is kept because other classes still read it.
      */
     public static final List<DropdownWidget> MACRO_SELECTORS = new ArrayList<>();
 
@@ -57,9 +50,6 @@ public class WidgetManager {
      */
     public static final Map<Widget, String> WIDGET_CROP = new IdentityHashMap<>();
 
-    private static DropdownWidget  farmSelector;
-    private static DropdownWidget  miningSelector;
-    private static final List<String> MINING_OPTIONS = Arrays.asList("None", Mining.MACRO_NAME);
     private static TextFieldWidget newFarmName;
 
     /**
@@ -84,43 +74,17 @@ public class WidgetManager {
         for (Runnable r : batch) r.run();
     }
 
-    /**
-     * Resets every macro-selector dropdown whose current value is not "None"
-     * and does not match {@code activeName} back to "None", without firing
-     * their onChange callbacks (to avoid loops).
-     */
-    public static void resetOtherSelectors(String activeName) {
-        for (DropdownWidget selector : MACRO_SELECTORS) {
-            if (!"None".equals(selector.getCurrent())
-                    && !selector.getCurrent().equals(activeName)) {
-                selector.resetToDefault(); // resets to "None" without firing onChange
-            }
-        }
-    }
-
     public static void init() {
+
+        // The skills / macros listed in the Choose Macro menu.
+        MacroRegistry.init();
 
         // ── GENERAL ───────────────────────────────────────────────────────────
         WIDGETS.add(new DropdownWidget("UI Theme", Category.General,
                 Arrays.asList("Light Mode", "Dark Mode"), "Dark Mode"));
 
         // ── MINING ─ General ──────────────────────────────────────────────────
-
-        miningSelector = new DropdownWidget("Macro", Category.Mining, MINING_OPTIONS, "None")
-                .subCategory("General")
-                .tooltip("Select the mining macro. Face down your lane, then press the start key. It digs and sweeps like you do and loots treasure chests for Gemstone Powder.");
-        miningSelector.onChange(() -> {
-            String chosen = miningSelector.getCurrent();
-            if ("None".equals(chosen)) {
-                MacroManager.deselect();
-            } else {
-                Farming.refreshWaypoints(null);
-                MacroManager.selectMacro(chosen, new Mining());
-            }
-            resetOtherSelectors(chosen);
-        });
-        register(miningSelector);
-        MACRO_SELECTORS.add(miningSelector);
+        // (Pick the macro in the Choose Macro menu.)
 
         WIDGETS.add(new ToggleWidget("Stop When Hurt", Category.Mining, true)
                 .subCategory("General")
@@ -138,6 +102,19 @@ public class WidgetManager {
         WIDGETS.add(new SliderWidget("Lane Length (blocks)", Category.Mining, 0f, 0f, 500f, 10f)
                 .subCategory("General")
                 .tooltip("Stops after digging this far along the lane. 0 = keep going until something stops it."));
+        ToggleWidget avoidHazards = register(new ToggleWidget("Avoid Hazards", Category.Mining, true)
+                .subCategory("General")
+                .tooltip("Watches the blocks ahead. At a drop, a gap, lava, fire, cactus or an unbreakable block it stops digging, looks where it is going and path-finds round it (walking, jumping, digging if needed), then goes back to the lane. Stops if there is no way."));
+        WIDGETS.add(new SliderWidget("Max Detour (blocks)", Category.Mining, 3f, 1f, 6f, 1f)
+                .subCategory("General")
+                .visibleWhen("miningAvoid", avoidHazards::isEnabled)
+                .tooltip("How far to the side the macro may go to get round trouble (the path-finder searches three times this far, at least 8 blocks)."));
+        WIDGETS.add(new ToggleWidget("Jump Gaps", Category.Mining, true)
+                .subCategory("General")
+                .tooltip("Lets the pathfinder jump up one block and sprint-jump over gaps of one or two blocks when that is quicker than walking round."));
+        WIDGETS.add(new ToggleWidget("Clear Obstacles", Category.Mining, true)
+                .subCategory("General")
+                .tooltip("If you stop making progress, looks at the block in front of you (foot or head level) and breaks it."));
         WIDGETS.add(new ToggleWidget("Snap To Cardinal", Category.Mining, true)
                 .subCategory("General")
                 .tooltip("Rounds your starting heading to the nearest north/south/east/west so the lane runs straight."));
@@ -146,22 +123,26 @@ public class WidgetManager {
                 .tooltip("Plays a sound when the macro stops by itself."));
 
         // ── MINING ─ Tuning (defaults are measured from a recorded session) ───
+        // The "v2" config keys keep values saved by older versions from overriding the new defaults.
 
-        WIDGETS.add(new SliderWidget("Sweep Yaw (deg)", Category.Mining, 24.8f, 5f, 45f, 0.5f)
+        WIDGETS.add(new DropdownWidget("Method", Category.Mining, Arrays.asList("Forward", "Strafe"), "Forward")
                 .subCategory("Tuning")
-                .tooltip("How far the view swings left and right while digging."));
-        WIDGETS.add(new SliderWidget("Sweep Pitch (deg)", Category.Mining, 13f, 3f, 25f, 0.5f)
-                .subCategory("Tuning")
+                .tooltip("Forward: W held most of the time with short A/D taps (how you dug for most of the recording). Strafe: A and D hand over to each other every loop. Applies on the next start."));
+        WIDGETS.add(new SliderWidget("Sweep Yaw (deg)", Category.Mining, 22f, 5f, 45f, 0.5f)
+                .subCategory("Tuning").configKey(() -> "Sweep Yaw (deg) v2")
+                .tooltip("How far the view swings left and right while digging. Above 25 you also strafe with the view (D while it sweeps right, A while it sweeps left); at 25 or below there is no strafing. Forward method."));
+        WIDGETS.add(new SliderWidget("Sweep Pitch (deg)", Category.Mining, 12f, 3f, 25f, 0.5f)
+                .subCategory("Tuning").configKey(() -> "Sweep Pitch (deg) v2")
                 .tooltip("How far the view swings up and down while digging."));
-        WIDGETS.add(new SliderWidget("Sweep Period (ms)", Category.Mining, 866f, 500f, 1500f, 10f)
-                .subCategory("Tuning")
-                .tooltip("Time for one full camera loop. Your strafing follows it."));
-        WIDGETS.add(new SliderWidget("Pitch Center (deg)", Category.Mining, -4.4f, -30f, 20f, 0.5f)
-                .subCategory("Tuning")
+        WIDGETS.add(new SliderWidget("Sweep Period (ms)", Category.Mining, 550f, 500f, 1500f, 10f)
+                .subCategory("Tuning").configKey(() -> "Sweep Period (ms) v2")
+                .tooltip("Time for one full camera loop. Your keys follow it."));
+        WIDGETS.add(new SliderWidget("Pitch Center (deg)", Category.Mining, -3f, -30f, 20f, 0.5f)
+                .subCategory("Tuning").configKey(() -> "Pitch Center (deg) v2")
                 .tooltip("The pitch the sweep is centred on (negative = slightly up)."));
-        WIDGETS.add(new DoubleSliderWidget("Chest Reaction (ms)", Category.Mining, 500f, 850f, 100f, 2000f, 10f)
-                .subCategory("Tuning")
-                .tooltip("Delay between 'You uncovered a treasure chest!' and letting go of attack. Lower = faster looting."));
+        WIDGETS.add(new DoubleSliderWidget("Chest Reaction (ms)", Category.Mining, 400f, 950f, 100f, 2000f, 10f)
+                .subCategory("Tuning").configKey(() -> "Chest Reaction (ms) v2")
+                .tooltip("Delay between 'You uncovered a treasure chest!' and letting go of attack (and W/A/D). Lower = faster looting."));
         WIDGETS.add(new DoubleSliderWidget("First Click Delay (ms)", Category.Mining, 90f, 330f, 50f, 1000f, 10f)
                 .subCategory("Tuning")
                 .tooltip("Delay between letting go of attack and the first right-click on a chest."));
@@ -210,26 +191,8 @@ public class WidgetManager {
                 .tooltip("Sets yaw/pitch using the mousemat, then sends /setspawn to set your garden spawn."));
 
         // ── FARMING ─ Setup ───────────────────────────────────────────────────
+        // Farms are selected in the Choose Macro menu; the selected farm's settings appear below.
 
-        // The dropdown lists ONLY farms the player has made. No presets.
-        farmSelector = new DropdownWidget("Farm", Category.Farming, FARM_OPTIONS, "None")
-                .subCategory("Setup")
-                .tooltip("Select which of your farms to run. Create one below first.");
-
-        farmSelector.onChange(() -> {
-            String chosen = farmSelector.getCurrent();
-            if ("None".equals(chosen)) {
-                MacroManager.deselect();
-                Farming.refreshWaypoints(null);
-            } else {
-                MacroManager.selectMacro(chosen, new Farming());
-            }
-            resetOtherSelectors(chosen);
-        });
-        register(farmSelector);
-        MACRO_SELECTORS.add(farmSelector);
-
-        // ── Create a farm ─────────────────────────────────────────────────────
         newFarmName = new TextFieldWidget("New Farm Name", Category.Farming, "")
                 .subCategory("Setup")
                 .tooltip("Type a name for a new farm, then press Create Farm.");
@@ -239,7 +202,7 @@ public class WidgetManager {
                 ButtonWidget.FillMode.DYNAMIC, ButtonWidget.Alignment.LEFT,
                 () -> runLater(WidgetManager::createFarmFromField))
                 .subCategory("Setup")
-                .tooltip("Creates an empty farm with the name above. Then pick it in the Farm dropdown and set up its route."));
+                .tooltip("Creates an empty farm with the name above. Then pick it in the Choose Macro menu (Farming) and set up its route here."));
 
         // ── FISHING ───────────────────────────────────────────────────────────
         // Per-farm widgets are added on demand by addFarm(); ConfigManager.load()
@@ -271,16 +234,7 @@ public class WidgetManager {
         addFarm(name);
         newFarmName.resetToDefault();
         ConfigManager.save();
-        chat("§aCreated farm \"" + name + "\". Select it in the Farm dropdown to set it up.");
-    }
-
-    /** Refreshes the dropdown's option list in place: empty with no farms, else "None" + farms. */
-    private static void refreshFarmOptions() {
-        FARM_OPTIONS.clear();
-        if (!CROPS.isEmpty()) {
-            FARM_OPTIONS.add("None");
-            FARM_OPTIONS.addAll(CROPS);
-        }
+        chat("§aCreated farm \"" + name + "\". Select it in the Choose Macro menu (Farming) to set it up.");
     }
 
     /**
@@ -292,11 +246,11 @@ public class WidgetManager {
     public static boolean addFarm(String farmName) {
         if (CROPS.contains(farmName)) return false;
         CROPS.add(farmName);
-        refreshFarmOptions();
 
         final String farm   = farmName;
         final String condId = "farm_" + farm;
-        final Supplier<Boolean> isSelected = () -> farm.equals(farmSelector.getCurrent());
+        // A farm's settings show while that farm is the selected macro (chosen in the Choose Macro menu).
+        final Supplier<Boolean> isSelected = () -> farm.equals(MacroManager.getSelectedMacro());
 
         TextFieldWidget yaw = new TextFieldWidget("Yaw", Category.Farming, "0")
                 .subCategory("Setup")
@@ -397,8 +351,7 @@ public class WidgetManager {
         if (!CROPS.contains(farm)) return;
 
         // Deselect first so the macro stops and waypoint markers vanish.
-        if (farm.equals(farmSelector.getCurrent())) {
-            farmSelector.resetToDefault();
+        if (farm.equals(MacroManager.getSelectedMacro())) {
             MacroManager.deselect();
             Farming.refreshWaypoints(null);
         }
@@ -415,7 +368,6 @@ public class WidgetManager {
         CROP_ROUTE.remove(farm);
 
         CROPS.remove(farm);
-        refreshFarmOptions();
         ConfigManager.removeFarm(farm);
         chat("§7Deleted farm \"" + farm + "\".");
     }

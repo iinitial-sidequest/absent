@@ -15,9 +15,9 @@ import java.util.Random;
  *    one loop every ~0.55 s.
  *  - W is held about 80% of the time: long holds (median 0.6 s, up to ~2 s) broken by short releases
  *    (median 0.2 s).
- *  - A and D are short taps (~0.17 s) in the direction the view is sweeping: A starts ~37 deg after the
- *    yaw's rightmost point, D ~213 deg after it. Not every loop has one (about 1 loop in 3 per key).
- *    The lane keeper nudges the odds (more A taps when you are right of the line, more D when left).
+ *  - A and D follow the view: D is held while the camera sweeps right, A while it sweeps left (the recording
+ *    shows A starting ~37 deg and D ~213 deg after the yaw's rightmost point), as one clean repeating loop.
+ *    {@link Params#strafe} switches this off (no A/D at all).
  *
  * STRAFE (the first twenty minutes of the session)
  *  - Yaw ~25 deg / pitch ~13 deg, one loop per ~0.87 s, A and D hand over to each other every loop,
@@ -45,6 +45,11 @@ public final class SweepModel {
         /** Hard limit on how far the amplitude may stray from nominal (log units, 0.12 = about +-12%). */
         public double ampClamp      = 0.12;
         public double periodClamp   = 0.12;
+        /**
+         * Forward method: strafe with the view (D while it sweeps right, A while it sweeps left, one clean loop).
+         * The macro turns this on only when the sweep yaw is above 25 degrees.
+         */
+        public boolean strafe       = true;
     }
 
     // ── STRAFE method: A/D handover ───────────────────────────────────────────────────────────
@@ -58,12 +63,6 @@ public final class SweepModel {
     private static final double[] X2_WUP_MS   = {-97, -47, 26, 88, 273, 373, 493};   // A up minus W up
 
     // ── FORWARD method (all measured on the recording) ────────────────────────────────────────
-    /** Phase (deg after yaw's rightmost point) at which a left (A) / right (D) tap starts. */
-    private static final double F_A_DOWN_PHASE = 37, F_D_DOWN_PHASE = 213, F_TAP_SIGMA = 28;
-    /** Tap hold time, ms: median / p10 / p90. */
-    private static final double F_TAP_MED = 170, F_TAP_P10 = 85, F_TAP_P90 = 340;
-    /** Chance that a given loop has an A / D tap when the lane keeper has no opinion. */
-    private static final double F_TAP_BASE = 0.34;
     /** W hold / release times, seconds: median / p10 / p90. */
     private static final double F_WHOLD_MED = 0.60, F_WHOLD_P10 = 0.20, F_WHOLD_P90 = 2.0;
     private static final double F_WGAP_MED  = 0.20, F_WGAP_P10  = 0.10, F_WGAP_P90  = 0.50;
@@ -103,9 +102,6 @@ public final class SweepModel {
     private double yawOff, pitchOff;
     private boolean keyA, keyD, keyW;
 
-    /** -1..+1, positive = the player needs to move right (see {@link #setStrafeBias}). */
-    private double strafeBias;
-
     public SweepModel(Params params, Random random) {
         this.p = params;
         this.rnd = random;
@@ -136,13 +132,6 @@ public final class SweepModel {
     }
 
     public Params params() { return p; }
-
-    /**
-     * Lane correction from the lane keeper: -1..+1, positive = the player needs to move RIGHT
-     * (it is left of the line), negative = needs to move left. Forward method only: it shifts the
-     * odds of an A tap (left) versus a D tap (right) on the next loops.
-     */
-    public void setStrafeBias(double bias) { this.strafeBias = Humanizer.clamp(bias, -1, 1); }
 
     /** Advances the model by one step (the macro calls this once per 50 ms tick). */
     public void step(double dtSec) {
@@ -183,13 +172,6 @@ public final class SweepModel {
     private void generateForwardCycle(long k) {
         double origin = 360.0 * k;
 
-        // A and D taps: only some loops, odds shifted by the lane correction.
-        double bias = strafeBias;                       // + = needs to go right
-        double pA = Humanizer.clamp(F_TAP_BASE - 0.28 * bias, 0.04, 0.80);
-        double pD = Humanizer.clamp(F_TAP_BASE + 0.28 * bias, 0.04, 0.80);
-        if (rnd.nextDouble() < pA) scheduleTap(KEY_A, origin + F_A_DOWN_PHASE + F_TAP_SIGMA * rnd.nextGaussian());
-        if (rnd.nextDouble() < pD) scheduleTap(KEY_D, origin + F_D_DOWN_PHASE + F_TAP_SIGMA * rnd.nextGaussian());
-
         // W: lay the hold / release pattern out through the end of this cycle.
         double end = origin + 360.0;
         while (wNextEdge < end) {
@@ -203,12 +185,6 @@ public final class SweepModel {
                 wNextEdge = Math.max(wNextEdge, lastScheduled[KEY_W]) + secToDeg(sampleSec(F_WHOLD_MED, F_WHOLD_P10, F_WHOLD_P90));
             }
         }
-    }
-
-    private void scheduleTap(int key, double downPhase) {
-        double hold = secToDeg(sampleSec(F_TAP_MED, F_TAP_P10, F_TAP_P90) / 1000.0);
-        schedule(key, true, downPhase);
-        schedule(key, false, Math.max(downPhase, lastDown[key]) + hold);
     }
 
     // ── STRAFE (original model) ───────────────────────────────────────────────────────────────
@@ -278,6 +254,12 @@ public final class SweepModel {
         double rad = Math.toRadians(absPhase);
         yawOff   = Math.exp(lnYawAmp)   * Math.cos(rad);
         pitchOff = Math.exp(lnPitchAmp) * Math.cos(rad + Math.toRadians(p.pitchLeadDeg));
+        if (forward) {
+            // Phase 0..180 the yaw is moving left, 180..360 moving right: strafe the way the view is going.
+            double ph = phaseDeg();
+            keyA = p.strafe && ph < 180.0;
+            keyD = p.strafe && ph >= 180.0;
+        }
     }
 
     public double yawOffset()   { return yawOff; }

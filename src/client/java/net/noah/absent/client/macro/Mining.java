@@ -26,6 +26,10 @@ import net.noah.absent.client.macro.mining.Humanizer;
 import net.noah.absent.client.macro.mining.LaneKeeper;
 import net.noah.absent.client.macro.mining.LootSequencer;
 import net.noah.absent.client.macro.mining.SweepModel;
+import net.noah.absent.client.macro.nav.AStar;
+import net.noah.absent.client.macro.nav.NavWorld;
+import net.noah.absent.client.macro.nav.PathExecutor;
+import net.minecraft.util.Mth;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -69,11 +73,14 @@ public class Mining implements Macro {
 
     private static final double TICK_SEC = 0.05;
 
-    /** Camera chases the chest this fraction of the remaining angle per tick (~160 ms to settle). */
-    private static final double AIM_ALPHA = 0.55;
-    /** Camera eases back onto the sweep after looting / at start. */
-    private static final double RETURN_ALPHA = 0.5;
-    private static final double START_ALPHA = 0.35;
+    /**
+     * Spring time constants (s) for the camera. Locking onto a chest is a quick snap: about 0.17 s to settle,
+     * and the first click goes out ~0.16 s after attack is released (as in the recording). Going back to the
+     * sweep after a click is just as quick (the recording's sweep resumes ~0.1 s after the click).
+     */
+    private static final double AIM_TAU = 0.035;
+    private static final double RETURN_TAU = 0.05;
+    private static final double START_TAU = 0.12;
     /**
      * Spring time constant (s) while simply following the sweep. Small, because the sweep is already smooth;
      * the spring only rounds off the corners where one tick's target hands over to the next.
@@ -85,7 +92,7 @@ public class Mining implements Macro {
      */
     private static final double SWEEP_LEAD_SEC = CameraFilter.TICK_SEC + 2 * SWEEP_TAU;
     /** While locked on a chest the sweep keeps a small residual wobble (fraction of its amplitude). */
-    private static final double LOOT_WOBBLE = 0.12;
+    private static final double LOOT_WOBBLE = 0.04;
 
     private static final long CLICK_RETRY_MS = 900;
     private static final long LOOTED_EXCLUDE_MS = 5000;
@@ -104,6 +111,8 @@ public class Mining implements Macro {
     private SliderWidget       w_sweepYaw, w_sweepPitch, w_sweepPeriod, w_pitchCenter;
     private DoubleSliderWidget w_reaction, w_clickDelay;
     private DropdownWidget     w_method;
+    private ToggleWidget       w_avoid, w_clear, w_jump;
+    private SliderWidget       w_detour;
 
     // ── Runtime state ─────────────────────────────────────────────────────────
 
@@ -123,13 +132,28 @@ public class Mining implements Macro {
     private final LaneKeeper laneKeeper = new LaneKeeper();
     private double pitchDrift;
 
+    // route planning and obstacle clearing
+    private final PathPlanner planner = new PathPlanner();
+    private BlockPos clearBlock;
+    private long clearSince, clearCooldownUntil;
+    private int clearFails;
+    private final ArrayDeque<double[]> recentPos = new ArrayDeque<>();
+
+    // drop handling: stand up, stop digging, look where we are going, then look back at the lane
+    /** The route being walked (null while digging). Planned by {@link AStar}, walked by {@link PathExecutor}. */
+    private PathExecutor exec;
+    private int navReplans;
+    private long navTriggerAt = -1, navResumeAt = -1;
+    /** How far along the lane (blocks) a route aims, so it comes back to the lane after the trouble. */
+    private static final double NAV_GOAL_AHEAD = 10.0;
+
     private long t0Nanos;
     private long tickNo;
     private long pausedAtNanos;
     private long pausedTotalNanos;
 
     private int smoothTicks;
-    private double smoothAlpha = START_ALPHA;
+    private double smoothTau = START_TAU;
 
     /** Per-frame camera follower; the tick sets its target, {@link #frame()} moves the view. */
     private final CameraFilter camera = new CameraFilter();
@@ -176,6 +200,14 @@ public class Mining implements Macro {
         laneYaw = readToggle(w_snapCardinal, true) ? Math.rint(yaw / 90.0) * 90.0 : yaw;
         laneKeeper.reset();
         pitchDrift = 0;
+        planner.reset();
+        exec = null;
+        navReplans = 0;
+        navTriggerAt = navResumeAt = -1;
+        clearBlock = null;
+        clearCooldownUntil = 0;
+        clearFails = 0;
+        recentPos.clear();
 
         sweep = null;                      // lets applySettings() re-read the Method dropdown for this run
         applySettings();
@@ -194,7 +226,7 @@ public class Mining implements Macro {
         pausedTotalNanos = 0;
         tickNo = 0;
         smoothTicks = 10;
-        smoothAlpha = START_ALPHA;
+        smoothTau = START_TAU;
         camera.reset();
         lastFrameNanos = 0;
 
@@ -237,11 +269,15 @@ public class Mining implements Macro {
         lastFrameNanos = 0;
         if (loot != null) loot.reset();
         targetChest = null;
+        exec = null;
+        navTriggerAt = navResumeAt = -1;
+        clearBlock = null;
+        recentPos.clear();
         posHistory.clear();
         announceTimes.clear();
         chestFirstSeen.clear();
         smoothTicks = 8;
-        smoothAlpha = START_ALPHA;
+        smoothTau = START_TAU;
     }
 
     // ── Per-tick ──────────────────────────────────────────────────────────────
@@ -273,9 +309,28 @@ public class Mining implements Macro {
         applySettings();
 
         // ── Camera targets ───────────────────────────────────────────────────
-        // Lane: where the invisible line is relative to us decides the view's centre heading and nudges A/D taps.
+        // Lane: where the invisible line is relative to us decides the view's centre heading.
+        // Soft lane planning (a small lateral offset away from hazards) and detecting trouble ahead.
+        if (readToggle(w_avoid, true)) {
+            planner.update(lv, p, startX, startZ, laneYaw, (int) readSlider(w_detour, 3));
+        } else {
+            planner.reset();
+        }
+
+        // ── Trouble ahead (a drop, a gap, lava, bedrock): stop digging and path-find round it ──
+        boolean trouble = readToggle(w_avoid, true) && planner.troubleAhead();
+        if (exec == null) {
+            if (trouble) {
+                if (navTriggerAt < 0) navTriggerAt = now + 150 + rnd.nextInt(200);   // a human takes a moment to react
+                else if (now >= navTriggerAt) { navTriggerAt = -1; navReplans = 0; if (!startRoute(p, lv, now)) return; }
+            } else {
+                navTriggerAt = -1;
+            }
+        }
+        if (exec != null) { walkRoute(p, lv, mc, now, trouble); return; }
+        if (now < navResumeAt) { refocus(p, mc); return; }
+
         double steer = steerLane(p);
-        sweep.setStrafeBias(laneKeeper.strafeBias());
         sweep.step(TICK_SEC);
 
         double yawC   = laneYaw + steer;
@@ -299,6 +354,9 @@ public class Mining implements Macro {
         }
 
         // ── Camera ───────────────────────────────────────────────────────────
+        // ── Obstacles ────────────────────────────────────────────────────────
+        BlockPos obstacle = findObstacle(p, lv, now, yawC, readToggle(w_clear, true) && !loot.looting());
+
         double desYaw = sweepYaw, desPitch = sweepPitch, tau = SWEEP_TAU;
         if (loot.looting() && targetChest != null) {
             Vec3 eye = p.getEyePosition();
@@ -309,23 +367,35 @@ public class Mining implements Macro {
             double wobble = loot.wantUse() ? 0.0 : LOOT_WOBBLE;
             desYaw   = AimMath.yawTo(dx, dz)        + wobble * sweep.yawOffset();
             desPitch = AimMath.pitchTo(dx, dy, dz)  + wobble * sweep.pitchOffset();
-            tau = alphaToTau(AIM_ALPHA * (0.9 + 0.2 * rnd.nextDouble()));
-            smoothTicks = 6;
-            smoothAlpha = RETURN_ALPHA;
+            tau = AIM_TAU * (0.85 + 0.3 * rnd.nextDouble());
+            smoothTicks = 5;                       // ~0.25 s of quick easing back onto the sweep afterwards
+            smoothTau = RETURN_TAU;
+        } else if (obstacle != null) {
+            // Dig stalled on a block the sweep can't reach (usually at foot level): look straight at it.
+            Vec3 eye = p.getEyePosition();
+            Vec3 aim = Vec3.atCenterOf(obstacle);
+            double dx = aim.x - eye.x, dy = aim.y - eye.y, dz = aim.z - eye.z;
+            desYaw   = AimMath.yawTo(dx, dz);
+            desPitch = AimMath.pitchTo(dx, dy, dz);
+            tau = AIM_TAU * (0.85 + 0.3 * rnd.nextDouble());
+            smoothTicks = 5;
+            smoothTau = RETURN_TAU;
         } else if (smoothTicks > 0) {
-            tau = alphaToTau(smoothAlpha);
+            tau = smoothTau;
             smoothTicks--;
         }
         camera.setTarget(desYaw, desPitch, tau, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
 
         // ── Keys ─────────────────────────────────────────────────────────────
-        // Movement keys keep following the sweep while looting, exactly as in the recording
-        // (only attack is released); the camera aim is what changes.
+        // While looting the player lets go of W/A/D together with attack and picks them up again ~0.1 s after
+        // the last click (see LootSequencer#wantMove), so they barely move while snapping onto chests.
         Options o = mc.options;
+        boolean move = loot.wantMove();
         holdKey(o.keyShift);                                   // sneak the whole time
-        setKey(o.keyUp,    sweep.keyW());
-        setKey(o.keyLeft,  sweep.keyA());
-        setKey(o.keyRight, sweep.keyD());
+        boolean clearing = obstacle != null;                    // push straight at the block, no strafing
+        setKey(o.keyUp,    move && (clearing || sweep.keyW()));
+        setKey(o.keyLeft,  move && !clearing && sweep.keyA());
+        setKey(o.keyRight, move && !clearing && sweep.keyD());
         setKey(o.keyAttack, loot.wantAttack());
         setKey(o.keyUse,    loot.wantUse());
     }
@@ -334,6 +404,139 @@ public class Mining implements Macro {
     private static double ampCompensation(double periodSec) {
         double wt = 2.0 * Math.PI / Math.max(0.2, periodSec) * SWEEP_TAU;
         return 1.0 + wt * wt;
+    }
+
+    // ── Routes round trouble ──────────────────────────────────────────────────
+
+    /**
+     * Plans a route from the player's block to a point {@link #NAV_GOAL_AHEAD} blocks further along the lane
+     * (A* with Baritone's moves and costs, see {@link AStar}). Stops the macro if there is no way at all.
+     *
+     * @return false when the macro was stopped
+     */
+    private boolean startRoute(LocalPlayer p, ClientLevel lv, long now) {
+        int sx = Mth.floor(p.getX()), sy = Mth.floor(p.getY() + 0.01), sz = Mth.floor(p.getZ());
+        double[] f = AimMath.laneForward(laneYaw), r = AimMath.laneRight(laneYaw);
+        double along = (p.getX() - startX) * f[0] + (p.getZ() - startZ) * f[1];
+        double goalAlong = along + NAV_GOAL_AHEAD;
+        int gx = Mth.floor(startX + f[0] * goalAlong), gz = Mth.floor(startZ + f[1] * goalAlong);
+        int maxLat = Math.max(8, (int) readSlider(w_detour, 3) * 3);
+
+        AStar.Bounds bounds = (x, y, z) -> {
+            double ax = (x + 0.5 - startX) * f[0] + (z + 0.5 - startZ) * f[1];
+            double lat = (x + 0.5 - startX) * r[0] + (z + 0.5 - startZ) * r[1];
+            return Math.abs(lat) <= maxLat && ax >= along - 3 && ax <= goalAlong + 4 && y >= sy - 4 && y <= sy + 3;
+        };
+        AStar.Result res = AStar.find(new NavWorld(lv), sx, sy, sz, gx, gz, readToggle(w_jump, true), bounds, 6000);
+        if (res == null || res.steps().size() < 2) {
+            fail("No way around the obstacle ahead.");
+            return false;
+        }
+        exec = new PathExecutor(res.steps(), rnd, now);
+        return true;
+    }
+
+    /**
+     * Walks the current route like a player: no digging along the lane, no crouching, the view on where we are
+     * going (see {@link PathExecutor}). When the route ends it plans again if the trouble is still ahead,
+     * otherwise the view goes back to the lane before digging resumes.
+     */
+    private void walkRoute(LocalPlayer p, ClientLevel lv, Minecraft mc, long now, boolean trouble) {
+        Options o = mc.options;
+        releaseKey(o.keyShift);
+        releaseKey(o.keyUse);
+        releaseKey(o.keyLeft);
+        releaseKey(o.keyRight);
+        releaseKey(o.keyDown);
+
+        PathExecutor.Status st = exec.tick(p, lv, now);
+        if (st != PathExecutor.Status.RUNNING) {
+            String why = exec.failReason;
+            exec = null;
+            releaseKey(o.keyUp);
+            releaseKey(o.keySprint);
+            releaseKey(o.keyJump);
+            releaseKey(o.keyAttack);
+            if (st == PathExecutor.Status.DONE && !trouble) {
+                navReplans = 0;
+                navResumeAt = now + 250 + rnd.nextInt(200);        // look back at the target before digging
+            } else if (navReplans < 4) {
+                navReplans++;
+                startRoute(p, lv, now);                            // trouble remains or the route was lost: plan again
+            } else {
+                fail("Could not get past the obstacle (" + (why.isEmpty() ? "route kept ending" : why) + ").");
+            }
+            return;
+        }
+
+        setKey(o.keyUp, exec.forward);
+        setKey(o.keySprint, exec.sprint);
+        setKey(o.keyJump, exec.jump);
+        setKey(o.keyAttack, exec.attack);
+        camera.setTarget(exec.lookYaw, exec.lookPitch, exec.lookTau, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
+        smoothTicks = 6;
+        smoothTau = RETURN_TAU * 1.5;
+    }
+
+    /** After a drop is behind us: crouch again and look back along the lane before digging resumes. */
+    private void refocus(LocalPlayer p, Minecraft mc) {
+        Options o = mc.options;
+        holdKey(o.keyShift);
+        releaseKey(o.keyAttack);
+        releaseKey(o.keyUse);
+        releaseKey(o.keyJump);
+        releaseKey(o.keySprint);
+        releaseKey(o.keyUp);
+        releaseKey(o.keyLeft);
+        releaseKey(o.keyRight);
+        double pitchC = Humanizer.clamp(readSlider(w_pitchCenter, -3.0), -40, 25);
+        camera.setTarget(laneYaw, pitchC, RETURN_TAU * 1.5, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
+    }
+
+    // ── Obstacles ─────────────────────────────────────────────────────────────
+
+    /** A solid block that can be broken (not bedrock, not a treasure chest). */
+    private static boolean isMineable(ClientLevel lv, BlockPos pos) {
+        var st = lv.getBlockState(pos);
+        return !st.isAir() && !st.is(Blocks.CHEST)
+                && !st.getCollisionShape(lv, pos).isEmpty()
+                && st.getDestroySpeed(lv, pos) >= 0;
+    }
+
+    private static boolean isSolid(ClientLevel lv, BlockPos pos) {
+        return !lv.getBlockState(pos).getCollisionShape(lv, pos).isEmpty();
+    }
+
+    /**
+     * When the player has stopped making progress while digging, finds the solid block in front of them
+     * (foot level first, then head level) and returns it so the camera can look straight at it and break it.
+     * Gives up on a block after 2 s, and stops trying after three misses in a row (the stuck failsafe takes over).
+     *
+     * @param allowed false while looting, which has priority
+     */
+    private BlockPos findObstacle(LocalPlayer p, ClientLevel lv, long now, double headingYaw, boolean allowed) {
+        recentPos.addLast(new double[]{p.getX(), p.getZ()});
+        while (recentPos.size() > 8) recentPos.removeFirst();
+        if (!allowed) { clearBlock = null; return null; }
+
+        if (clearBlock != null) {
+            boolean solid = isSolid(lv, clearBlock);
+            if (solid && now - clearSince <= 2000) return clearBlock;
+            if (solid) clearFails++; else clearFails = 0;
+            clearBlock = null;
+            clearCooldownUntil = now + (solid ? 1500 : 150);
+            return null;
+        }
+        if (now < clearCooldownUntil || clearFails >= 3 || recentPos.size() < 8) return null;
+
+        double[] old = recentPos.peekFirst();
+        if (Math.hypot(p.getX() - old[0], p.getZ() - old[1]) > 0.25) return null;   // still making progress
+
+        double[] f = AimMath.laneForward(headingYaw);
+        BlockPos foot = BlockPos.containing(p.getX() + f[0] * 0.9, p.getY() + 0.1, p.getZ() + f[1] * 0.9);
+        BlockPos pick = isMineable(lv, foot) ? foot : (isMineable(lv, foot.above()) ? foot.above() : null);
+        if (pick != null) { clearBlock = pick; clearSince = now; }
+        return clearBlock;
     }
 
     // ── Failsafes ─────────────────────────────────────────────────────────────
@@ -398,7 +601,8 @@ public class Mining implements Macro {
      */
     private double steerLane(LocalPlayer p) {
         double[] right = AimMath.laneRight(laneYaw);
-        double cross = (p.getX() - startX) * right[0] + (p.getZ() - startZ) * right[1];   // + = right of the lane
+        double cross = (p.getX() - startX) * right[0] + (p.getZ() - startZ) * right[1]
+                - planner.offset();   // + = right of the planned line (the lane, or the detour around trouble)
         pitchDrift = Humanizer.ouStep(rnd, pitchDrift, 0, 0.005, 2.0);
         return laneKeeper.step(cross, rnd);
     }
@@ -502,12 +706,6 @@ public class Mining implements Macro {
 
     // ── Rotation ──────────────────────────────────────────────────────────────
 
-    /** The old "fraction of the remaining angle per tick" settings expressed as a spring time constant. */
-    private static double alphaToTau(double alpha) {
-        double a = Humanizer.clamp(alpha, 0.01, 0.99);
-        return -CameraFilter.TICK_SEC / Math.log(1.0 - a);
-    }
-
     /**
      * Runs once per RENDERED frame (see {@code AbsentClient}). Moves the view a little toward the camera
      * filter's goal, in whole mouse counts, and updates the previous-rotation fields exactly as
@@ -549,6 +747,10 @@ public class Mining implements Macro {
         w_laneLength   = find(SliderWidget.class,       "Lane Length (blocks)",  "General");
         w_snapCardinal = find(ToggleWidget.class,       "Snap To Cardinal",      "General");
         w_alertSound   = find(ToggleWidget.class,       "Alert Sound",           "General");
+        w_avoid        = find(ToggleWidget.class,       "Avoid Hazards",         "General");
+        w_clear        = find(ToggleWidget.class,       "Clear Obstacles",       "General");
+        w_jump         = find(ToggleWidget.class,       "Jump Gaps",             "General");
+        w_detour       = find(SliderWidget.class,       "Max Detour (blocks)",   "General");
         w_method       = find(DropdownWidget.class,     "Method",                "Tuning");
         w_sweepYaw     = find(SliderWidget.class,       "Sweep Yaw (deg)",       "Tuning");
         w_sweepPitch   = find(SliderWidget.class,       "Sweep Pitch (deg)",     "Tuning");
@@ -579,9 +781,13 @@ public class Mining implements Macro {
             sweepParams.periodSec    = STR_PERIOD_MS * periodS / FWD_PERIOD_MS / 1000.0;
             sweepParams.pitchLeadDeg = STR_LEAD;
         }
+        // Strafing (D while the view sweeps right, A while it sweeps left) only when the sweep yaw is above 25.
+        sweepParams.strafe = yawS > 25.0;
         if (w_reaction != null) {
             lootCfg.reactP10 = w_reaction.getMinValue();
             lootCfg.reactP90 = Math.max(w_reaction.getMaxValue(), w_reaction.getMinValue() + 1);
+            // The recorded reaction is skewed (median close to the fast end), so keep the median low in the range.
+            lootCfg.reactMedian = lootCfg.reactP10 + 0.15 * (lootCfg.reactP90 - lootCfg.reactP10);
         }
         if (w_clickDelay != null) {
             lootCfg.clickP10 = w_clickDelay.getMinValue();
@@ -639,6 +845,8 @@ public class Mining implements Macro {
 
     public String getPhaseLabel() {
         if (paused || screenHold) return "Paused";
-        return loot != null && loot.looting() ? "Looting" : "Digging";
+        if (loot != null && loot.looting()) return "Looting";
+        if (exec != null) return "Detour";
+        return clearBlock != null ? "Clearing" : "Digging";
     }
 }
