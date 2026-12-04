@@ -473,6 +473,7 @@ public class Mining implements Macro {
             return false;
         }
         exec = new PathExecutor(res.steps(), rnd, now);
+        exec.laneYaw = laneYaw;                 // keep the view near the lane and strafe round the trouble
         return true;
     }
 
@@ -484,15 +485,15 @@ public class Mining implements Macro {
     private void walkRoute(LocalPlayer p, ClientLevel lv, Minecraft mc, long now, boolean trouble) {
         Options o = mc.options;
         releaseKey(o.keyUse);
-        releaseKey(o.keyLeft);
-        releaseKey(o.keyRight);
-        releaseKey(o.keyDown);
 
         PathExecutor.Status st = exec.tick(p, lv, now);
         if (st != PathExecutor.Status.RUNNING) {
             String why = exec.failReason;
             exec = null;
             releaseKey(o.keyUp);
+            releaseKey(o.keyLeft);
+            releaseKey(o.keyRight);
+            releaseKey(o.keyDown);
             releaseKey(o.keySprint);
             releaseKey(o.keyJump);
             releaseKey(o.keyAttack);
@@ -511,6 +512,9 @@ public class Mining implements Macro {
         }
 
         setKey(o.keyShift, exec.sneak);
+        setKey(o.keyLeft, exec.left);
+        setKey(o.keyRight, exec.right);
+        setKey(o.keyDown, exec.back);
         setKey(o.keyUp, exec.forward);
         setKey(o.keySprint, exec.sprint);
         setKey(o.keyJump, exec.jump);

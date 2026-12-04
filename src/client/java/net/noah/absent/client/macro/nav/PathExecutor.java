@@ -36,6 +36,17 @@ public final class PathExecutor {
     public boolean forward, sprint, jump, attack;
     /** Crouch while an edge is next to the player or the next block, so the walk cannot slip off it. */
     public boolean sneak;
+    /** Strafe and back keys. Flat steps are walked with W plus A/D (see {@link #laneYaw}), not by turning to face every block. */
+    public boolean left, right, back;
+    /**
+     * The lane heading. When set, flat steps keep the view near it (it leans toward the way the route goes, but
+     * not all the way) and the rest of the direction change is covered by strafing, as in the recording:
+     * W ~78% of a detour, A/D on ~22% of ticks, view turning < 1 deg per tick. NaN = face every step (old behaviour).
+     */
+    public double laneYaw = Double.NaN;
+    private static final double LEAN_DEG = 38, LEAN_EDGE_DEG = 30;
+    private long nextTapAt, tapUntil;
+    private int tapDir;
     public double lookYaw, lookPitch, lookTau = 0.05;
     public String failReason = "";
 
@@ -58,7 +69,7 @@ public final class PathExecutor {
     public int remaining() { return path.size() - 1 - idx; }
 
     public Status tick(LocalPlayer p, ClientLevel lv, long now) {
-        forward = sprint = jump = attack = sneak = false;
+        forward = sprint = jump = attack = sneak = left = right = back = false;
         int last = path.size() - 1;
         if (last < 1) return Status.DONE;
 
@@ -140,6 +151,35 @@ public final class PathExecutor {
         forward = yawErr < (mt == MoveType.PARKOUR ? 15 : edge ? 20 : 50);
         // The recorded player almost never sprints (0.2% of ticks); only a parkour jump needs it.
         sprint = forward && mt == MoveType.PARKOUR && yawErr < 25 && !p.isInWater();
+
+        if (flat && !Double.isNaN(laneYaw)) {
+            // Keep the view near the lane and walk toward the next block with W plus A/D.
+            double lean = edge ? LEAN_EDGE_DEG : LEAN_DEG;
+            lookYaw = laneYaw + Humanizer.clamp(AimMath.wrap(lookYaw - laneYaw), -lean, lean);
+            double err = Math.hypot(AimMath.wrap(lookYaw - p.getYRot()), lookPitch - p.getXRot());
+            lookTau = Humanizer.clamp(0.03 + 0.0004 * err, 0.03, 0.08);
+
+            double mvx = to.x() + 0.5 + jx * (edge ? 0 : 0.5) - px, mvz = to.z() + 0.5 + jz * (edge ? 0 : 0.5) - pz;
+            double dist = Math.hypot(mvx, mvz);
+            sprint = false;
+            if (dist > 0.2) {
+                double rel = Math.toRadians(AimMath.wrap(AimMath.yawTo(mvx, mvz) - p.getYRot()));   // + = target is to the right
+                double fwdC = Math.cos(rel), rightC = Math.sin(rel);
+                forward = fwdC > 0.25;
+                back = fwdC < -0.6;
+                right = rightC > 0.30;
+                left = rightC < -0.30;
+            }
+            // A person's hands are never perfectly still: a short A or D tap now and then (not near an edge).
+            if (!edge && forward) {
+                if (now >= nextTapAt) {
+                    tapDir = rnd.nextBoolean() ? 1 : -1;
+                    tapUntil = now + 80 + rnd.nextInt(150);
+                    nextTapAt = now + 600 + rnd.nextInt(1000);
+                }
+                if (now < tapUntil && !left && !right) { left = tapDir < 0; right = tapDir > 0; }
+            }
+        }
 
         double tx = to.x() + 0.5, tz = to.z() + 0.5;
         Vec3 vel = p.getDeltaMovement();
