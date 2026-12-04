@@ -366,6 +366,7 @@ public class Mining implements Macro {
         }
         if (exec != null) { walkRoute(p, lv, mc, now, trouble || belowLevel); return; }
         if (now < navResumeAt) { refocus(p, mc); return; }
+        camera.setHuman(false);                 // digging and looting keep the tight spring
 
         double steer = steerLane(p, now);
         sweep.step(TICK_SEC);
@@ -519,6 +520,7 @@ public class Mining implements Macro {
         setKey(o.keySprint, exec.sprint);
         setKey(o.keyJump, exec.jump);
         setKey(o.keyAttack, exec.attack);
+        camera.setHuman(true);                  // human-style moves while walking round trouble
         camera.setTarget(exec.lookYaw, exec.lookPitch, exec.lookTau, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
         smoothTicks = 6;
         smoothTau = RETURN_TAU * 1.5;
@@ -536,6 +538,7 @@ public class Mining implements Macro {
         releaseKey(o.keyLeft);
         releaseKey(o.keyRight);
         double pitchC = Humanizer.clamp(readSlider(w_pitchCenter, -3.0), -40, 25);
+        camera.setHuman(true);
         camera.setTarget(laneYaw, pitchC, RETURN_TAU * 1.5, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
     }
 
@@ -615,6 +618,7 @@ public class Mining implements Macro {
         releaseKey(o.keyRight);
         releaseKey(o.keySprint);
         releaseKey(o.keyJump);
+        camera.setHuman(true);
         camera.setTarget(hopYaw, hopPitch, AIM_TAU * 1.5, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
 
         double moved = Math.hypot(p.getX() - hopFromX, p.getZ() - hopFromZ);
