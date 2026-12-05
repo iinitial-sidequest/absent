@@ -22,7 +22,7 @@ public final class NavCosts {
     }
 
     /** Time to dig through one block, plus Baritone's tie-breaker so it prefers not to dig when it can walk. */
-    public static final double BREAK = 20.0;
+    public static final double BREAK = 4.0;      // the player breaks ore and stone in 0.05-0.15 s (1-3 ticks)
     public static final double BREAK_PENALTY = 2.0;
 
     /** Baritone's heuristic scale: ticks per block of straight-line distance. */

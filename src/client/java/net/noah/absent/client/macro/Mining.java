@@ -81,6 +81,8 @@ public class Mining implements Macro {
      * and the first click goes out ~0.16 s after attack is released (as in the recording). Going back to the
      * sweep after a click is just as quick (the recording's sweep resumes ~0.1 s after the click).
      */
+    /** Strafe method: the recording travels about 4.4 degrees to the right of where the view points, so aim that far left. */
+    private static final double STRAFE_VIEW_PRIOR = -4.4;
     private static final double PITCH_CENTER = -3.0;      // degrees; the sweep is centred slightly above level
     private static final double AIM_TAU = 0.035;
     private static final double RETURN_TAU = 0.05;
@@ -162,17 +164,17 @@ public class Mining implements Macro {
     private int navReplans;
     private long navTriggerAt = -1, navResumeAt = -1;
     /** How far along the lane (blocks) a route aims, so it comes back to the lane after the trouble. */
-    private static final double NAV_GOAL_AHEAD = 10.0;
+    private static final double NAV_GOAL_AHEAD = 6.0;
     /**
      * Goals tried in turn, nearest first. Structures here are often wider than 10 blocks (the recorded detours
      * walk about 34 blocks to make 23), so a goal that sits inside one must not end the search.
      */
-    private static final double[] NAV_GOAL_LADDER = {NAV_GOAL_AHEAD, 18.0, 28.0};
+    private static final double[] NAV_GOAL_LADDER = {NAV_GOAL_AHEAD, 10.0, 18.0, 28.0};
     /** How far back along the lane a route may go to get round something (backtracking), and how far to the side. */
     private static final double NAV_BACKTRACK = 12.0;
     private static final int NAV_MIN_LATERAL = 14;
     /** Attacking one block this long without it breaking means it will not break here (ore and stone take 0.05-0.15 s). */
-    private static final long STALL_MS = 350;
+    private static final long STALL_MS = 200;
     private BlockPos stallPos;
     private net.minecraft.world.level.block.Block stallBlock;
     private long stallSince;
@@ -280,6 +282,7 @@ public class Mining implements Macro {
 
         sweep = null;                      // lets applySettings() re-read the Method dropdown for this run
         applySettings();
+        laneKeeper.reset();                // again, now that the method's starting offset is known
         sweep = new SweepModel(sweepParams, rnd);
         loot = new LootSequencer(lootCfg, rnd);
 
@@ -489,11 +492,15 @@ public class Mining implements Macro {
         // the last click (see LootSequencer#wantMove), so they barely move while snapping onto chests.
         Options o = mc.options;
         boolean move = loot.wantMove();
-        holdKey(o.keyShift);                                   // sneak the whole time
         boolean clearing = obstacle != null;                    // push straight at the block, no strafing
-        setKey(o.keyUp,    move && (clearing || sweep.keyW()));
-        setKey(o.keyLeft,  move && !clearing && sweep.keyA());
-        setKey(o.keyRight, move && !clearing && sweep.keyD());
+        boolean kW = move && (clearing || sweep.keyW()), kA = move && !clearing && sweep.keyA(), kD = move && !clearing && sweep.keyD();
+        // Sneak the whole time, except right at a one or two block drop (often one the mining spread just made):
+        // crouching refuses to step down, so the dig would stand there. Deeper drops and lava keep the crouch on.
+        int drop = (kW || kA || kD) ? dropAhead(p, lv, kW, false, kA, kD) : 0;
+        if (drop >= 1) releaseKey(o.keyShift); else holdKey(o.keyShift);
+        setKey(o.keyUp,    kW);
+        setKey(o.keyLeft,  kA);
+        setKey(o.keyRight, kD);
         setKey(o.keyAttack, loot.wantAttack());
         setKey(o.keyUse,    loot.wantUse());
         trackStall(mc, lv, now, loot.wantAttack());
@@ -786,21 +793,22 @@ public class Mining implements Macro {
      */
     private BlockPos findObstacle(LocalPlayer p, ClientLevel lv, long now, double headingYaw, boolean allowed) {
         recentPos.addLast(new double[]{p.getX(), p.getZ()});
-        while (recentPos.size() > 8) recentPos.removeFirst();
+        while (recentPos.size() > 4) recentPos.removeFirst();     // blocks break in 0.05-0.15 s: a stall of 0.2 s is already a stall
         if (!allowed) { clearBlock = null; return null; }
 
         if (clearBlock != null) {
             boolean solid = isSolid(lv, clearBlock);
-            if (solid && now - clearSince <= 2000) return clearBlock;
-            if (solid) clearFails++; else clearFails = 0;
+            if (solid && now - clearSince <= 700) return clearBlock;
+            if (solid) { clearFails++; Unminable.strike(clearBlock, lv.getBlockState(clearBlock)); }   // would not break: go round it
+            else clearFails = 0;
             clearBlock = null;
             clearCooldownUntil = now + (solid ? 1500 : 150);
             return null;
         }
-        if (now < clearCooldownUntil || clearFails >= 3 || recentPos.size() < 8) return null;
+        if (now < clearCooldownUntil || clearFails >= 3 || recentPos.size() < 4) return null;
 
         double[] old = recentPos.peekFirst();
-        if (Math.hypot(p.getX() - old[0], p.getZ() - old[1]) > 0.25) return null;   // still making progress
+        if (Math.hypot(p.getX() - old[0], p.getZ() - old[1]) > 0.15) return null;   // still making progress (the mining spread clears the way itself)
 
         double[] f = AimMath.laneForward(headingYaw);
         BlockPos foot = BlockPos.containing(p.getX() + f[0] * 0.9, p.getY() + 0.1, p.getZ() + f[1] * 0.9);
@@ -995,11 +1003,11 @@ public class Mining implements Macro {
         if (now - lastSteerAt > 300) laneTrack.clear();         // a gap (route, loot, turn): start measuring afresh
         lastSteerAt = now;
         laneTrack.addLast(new double[]{along, cross});
-        while (laneTrack.size() > 41) laneTrack.pollFirst();
-        double travel = Double.NaN;                              // where we really travel, relative to the lane, over ~2 s
-        if (laneTrack.size() > 40) {
+        while (laneTrack.size() > 81) laneTrack.pollFirst();
+        double travel = Double.NaN;                              // where we really travel, relative to the lane, over ~4 s (several sweeps)
+        if (laneTrack.size() > 80) {
             double[] o = laneTrack.peekFirst();
-            if (along - o[0] > 2.0) travel = Math.toDegrees(Math.atan2(cross - o[1], along - o[0]));
+            if (along - o[0] > 5.0) travel = Math.toDegrees(Math.atan2(cross - o[1], along - o[0]));   // only while really moving
         }
         double steer = laneKeeper.step(cross, travel, rnd);
         // Just past an obstacle the player is usually off the lane. The gentle lane keeper (9 deg max) would take
@@ -1013,6 +1021,34 @@ public class Mining implements Macro {
             }
         }
         return steer;
+    }
+
+    /**
+     * Looks half a block or so ahead in the direction the keys push. Returns 0 for solid ground, 1 or 2 for a drop of that
+     * many blocks onto a safe floor, and -1 when any part of the player would be over something deeper or harmful.
+     */
+    private int dropAhead(LocalPlayer p, ClientLevel lv, boolean kf, boolean kb, boolean kl, boolean kr) {
+        if (!p.onGround()) return 0;
+        double fwd = (kf ? 1 : 0) - (kb ? 1 : 0), str = (kr ? 1 : 0) - (kl ? 1 : 0);
+        double yaw = Math.toRadians(p.getYRot());
+        double dx = -Math.sin(yaw) * fwd - Math.cos(yaw) * str, dz = Math.cos(yaw) * fwd - Math.sin(yaw) * str;
+        double len = Math.hypot(dx, dz);
+        if (len < 1e-6) return 0;
+        Vec3 v = p.getDeltaMovement();
+        double px = p.getX() + dx / len * 0.7 + v.x * 2, pz = p.getZ() + dz / len * 0.7 + v.z * 2;
+        int by = Mth.floor(p.getY() + 0.01);
+        NavWorld nav = new NavWorld(lv);
+        int deepest = 0;
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                int cx = Mth.floor(px + 0.3 * sx), cz = Mth.floor(pz + 0.3 * sz);
+                if (!nav.passable(cx, by, cz) || !nav.passable(cx, by + 1, cz)) continue;
+                int fd = nav.fallDistance(cx, by, cz, 2);
+                if (fd < 0) return -1;
+                deepest = Math.max(deepest, fd);
+            }
+        }
+        return deepest;
     }
 
     /**
@@ -1283,6 +1319,7 @@ public class Mining implements Macro {
     /** Pushes the current slider values into the models (so tuning works while running). */
     private void applySettings() {
         boolean forward = w_method == null || !"Strafe".equals(w_method.getCurrent());
+        laneKeeper.setPrior(forward ? 0.0 : STRAFE_VIEW_PRIOR);
         if (sweep == null) sweepParams.forward = forward;      // the method is fixed once the macro is running
         // Everything about the sweep comes from the method: Forward and Strafe each have their own measured shape.
         if (sweepParams.forward) {

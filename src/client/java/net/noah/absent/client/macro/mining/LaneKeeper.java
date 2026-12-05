@@ -23,10 +23,13 @@ public final class LaneKeeper {
     /** Largest travel angle asked for, degrees. */
     public static final double MAX_PURSUIT = 14.0;
     /** Learned offset: fraction of the heading error added per tick. */
-    public static final double KH = 0.012;
+    public static final double KH = 0.006;
     /** Largest offset from the lane heading, degrees. */
-    public static final double MAX_OFFSET = 35.0;
-    private double offset, steer, wander;
+    public static final double MAX_OFFSET = 14.0;
+    private double offset, steer, wander, prior;
+
+    /** Where the offset starts (and restarts) before anything has been measured. */
+    public void setPrior(double deg) { prior = deg; }
 
     /**
      * @param crossBlocks sideways distance from the lane line, positive = to the right of it
@@ -45,5 +48,5 @@ public final class LaneKeeper {
 
     public double learnedOffsetDeg() { return offset; }
 
-    public void reset() { offset = steer = wander = 0; }
+    public void reset() { offset = steer = prior; wander = 0; }
 }
