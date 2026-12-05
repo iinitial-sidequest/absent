@@ -207,6 +207,15 @@ public class Mining implements Macro {
     /** Recent "You uncovered a treasure chest!" times (ms on the macro clock). */
     private final ArrayDeque<Long> announceTimes = new ArrayDeque<>();
     private long lastClickKey = Long.MIN_VALUE;
+    /** Announced chests that were seen but not opened yet (key -> time noticed). Recalled when out of reach. */
+    private final Map<Long, Long> pendingChests = new HashMap<>();
+    private final Map<Long, Integer> recallTries = new HashMap<>();
+    private long recallTarget = Long.MIN_VALUE;      // chest the current route is heading for
+    private long recallCooldownUntil;
+    private static final long PENDING_TTL_MS = 45_000;
+    private static final double RECALL_RANGE = 14.0;
+    private static final int RECALL_MAX_TRIES = 2;
+    private List<BlockPos> chestsNow = new ArrayList<>(4);
 
     // stuck detection
     private final ArrayDeque<double[]> posHistory = new ArrayDeque<>();
@@ -262,6 +271,10 @@ public class Mining implements Macro {
         excludedUntil.clear();
         chestFirstSeen.clear();
         announceTimes.clear();
+        pendingChests.clear();
+        recallTries.clear();
+        recallTarget = Long.MIN_VALUE;
+        recallCooldownUntil = 0;
         lastClickKey = Long.MIN_VALUE;
         posHistory.clear();
         chestsLooted = 0;
@@ -322,6 +335,8 @@ public class Mining implements Macro {
         posHistory.clear();
         announceTimes.clear();
         chestFirstSeen.clear();
+        pendingChests.clear();
+        recallTarget = Long.MIN_VALUE;
         smoothTicks = 8;
         smoothTau = START_TAU;
     }
@@ -367,8 +382,18 @@ public class Mining implements Macro {
         boolean trouble = readToggle(w_avoid, true) && planner.troubleAhead();
         // Fell below the working level (a pit, a cave, a walked-off edge): get back up to it, like the recording does.
         boolean belowLevel = p.onGround() && startY - p.getY() >= 1.5;
+
+        // Chests come first: scan every tick (also while routing), and loot one that is in reach before anything else.
+        List<BlockPos> chests = findChests(p, lv, now);
+        chestsNow = chests;
+        boolean lootBusy = !chests.isEmpty() || loot.looting();
+        if (lootBusy && exec != null && hopPhase == 0 && p.onGround()) {
+            stopRoute(mc);                       // a chest is within reach: drop the detour and open it
+            recallTarget = Long.MIN_VALUE;
+        }
         if (hopPhase != 0) { runHop(p, lv, mc, now); return; }
-        if (exec == null) {
+        if (exec == null && !lootBusy && now >= recallCooldownUntil) startRecall(p, lv, now);   // back for a missed chest
+        if (exec == null && !lootBusy) {
             if (trouble || belowLevel) {
                 if (navTriggerAt < 0) navTriggerAt = now + 150 + rnd.nextInt(200);   // a human takes a moment to react
                 else if (now >= navTriggerAt) {
@@ -380,7 +405,7 @@ public class Mining implements Macro {
                 navTriggerAt = -1;
             }
         }
-        if (exec != null) { walkRoute(p, lv, mc, now, trouble || belowLevel); return; }
+        if (exec != null) { walkRoute(p, lv, mc, now, (trouble || belowLevel) && recallTarget == Long.MIN_VALUE); return; }
         if (now < navResumeAt) { refocus(p, mc); return; }
         camera.setHuman(false);                 // digging and looting keep the tight spring
 
@@ -396,7 +421,6 @@ public class Mining implements Macro {
         double sweepPitch = pitchC + comp * sweep.pitchOffsetAhead(SWEEP_LEAD_SEC);
 
         // ── Chests ───────────────────────────────────────────────────────────
-        List<BlockPos> chests = findChests(p, lv, now);
         pickTarget(p, chests);
         boolean onChest = crosshairOnChest(mc, lv, chests);
         loot.update(now, chests.size(), onChest);
@@ -548,6 +572,14 @@ public class Mining implements Macro {
             releaseKey(o.keySprint);
             releaseKey(o.keyJump);
             releaseKey(o.keyAttack);
+            if (recallTarget != Long.MIN_VALUE) {          // a trip back for a chest: no replanning, never fatal
+                if (st != PathExecutor.Status.DONE) pendingChests.remove(recallTarget);
+                recallTarget = Long.MIN_VALUE;
+                navResumeAt = now + 150 + rnd.nextInt(150);
+                recoverUntil = now + RECOVER_MS;
+                laneKeeper.reset();
+                return;
+            }
             if (st == PathExecutor.Status.DONE && !trouble) {
                 navReplans = 0;
                 navResumeAt = now + 250 + rnd.nextInt(200);        // look back at the target before digging
@@ -844,6 +876,69 @@ public class Mining implements Macro {
         return steer;
     }
 
+    private void stopRoute(Minecraft mc) {
+        Options o = mc.options;
+        exec = null;
+        releaseKey(o.keyUp); releaseKey(o.keyLeft); releaseKey(o.keyRight); releaseKey(o.keyDown);
+        releaseKey(o.keySprint); releaseKey(o.keyJump); releaseKey(o.keyAttack); releaseKey(o.keyShift);
+        navTriggerAt = -1;
+    }
+
+    /**
+     * Walks back to the nearest announced chest that was seen but not opened (the route was busy, or it was
+     * out of reach). Plans to a standing cell within arm's length of it. Gives up after a couple of tries.
+     */
+    private boolean startRecall(LocalPlayer p, ClientLevel lv, long now) {
+        if (pendingChests.isEmpty()) return false;
+        Vec3 pos = p.position();
+        long bestKey = Long.MIN_VALUE;
+        double best = Double.MAX_VALUE;
+        for (java.util.Iterator<Map.Entry<Long, Long>> it = pendingChests.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<Long, Long> e = it.next();
+            BlockPos c = BlockPos.of(e.getKey());
+            Long ex = excludedUntil.get(e.getKey());
+            if (now - e.getValue() > PENDING_TTL_MS || !lv.getBlockState(c).is(Blocks.CHEST)) { it.remove(); continue; }
+            if (ex != null && ex > now) continue;
+            if (recallTries.getOrDefault(e.getKey(), 0) >= RECALL_MAX_TRIES) continue;
+            double d = Vec3.atCenterOf(c).distanceTo(pos);
+            if (d <= RECALL_RANGE && d < best) { best = d; bestKey = e.getKey(); }
+        }
+        if (bestKey == Long.MIN_VALUE) return false;
+        recallCooldownUntil = now + 600;
+        recallTries.merge(bestKey, 1, Integer::sum);
+
+        BlockPos chest = BlockPos.of(bestKey);
+        int sx = Mth.floor(p.getX()), sy = Mth.floor(p.getY() + 0.01), sz = Mth.floor(p.getZ());
+        NavWorld nav = new NavWorld(lv);
+        JumpProfile jp = JumpProfile.of(p);
+        // candidate standing cells around the chest, nearest to us first (feet level with or below the chest)
+        List<int[]> cand = new ArrayList<>();
+        for (int dx = -3; dx <= 3; dx++) for (int dz = -3; dz <= 3; dz++) for (int dy = -2; dy <= 0; dy++) {
+            int x = chest.getX() + dx, y = chest.getY() + dy, z = chest.getZ() + dz;
+            if (!nav.standable(x, y, z)) continue;
+            Vec3 eye = new Vec3(x + 0.5, y + 1.62, z + 0.5);
+            if (eye.distanceTo(Vec3.atCenterOf(chest)) > 3.6) continue;
+            cand.add(new int[]{x, y, z});
+        }
+        cand.sort(java.util.Comparator.comparingDouble(c -> Math.abs(c[0] + 0.5 - p.getX()) + Math.abs(c[1] - p.getY()) * 2 + Math.abs(c[2] + 0.5 - p.getZ())));
+        int minX = Math.min(sx, chest.getX()) - 8, maxX = Math.max(sx, chest.getX()) + 8;
+        int minZ = Math.min(sz, chest.getZ()) - 8, maxZ = Math.max(sz, chest.getZ()) + 8;
+        int minY = Math.min(sy, chest.getY()) - NAV_DEPTH, maxY = Math.max(sy, chest.getY()) + 3;
+        AStar.Bounds bounds = (x, y, z) -> x >= minX && x <= maxX && z >= minZ && z <= maxZ && y >= minY && y <= maxY;
+        for (int i = 0; i < Math.min(cand.size(), 6); i++) {
+            int[] c = cand.get(i);
+            AStar.Result res = AStar.find(nav, sx, sy, sz, c[0], c[2], c[1], jp, readToggle(w_jump, true), bounds, 4000);
+            if (res != null && res.complete() && res.steps().size() >= 2) {
+                exec = new PathExecutor(res.steps(), rnd, now);
+                exec.laneYaw = laneYaw;
+                recallTarget = bestKey;
+                return true;
+            }
+        }
+        pendingChests.remove(bestKey);       // no way there
+        return false;
+    }
+
     // ── Chests ────────────────────────────────────────────────────────────────
 
     /**
@@ -867,7 +962,7 @@ public class Mining implements Macro {
 
         Vec3 eye = p.getEyePosition();
         double reach = Math.min(p.blockInteractionRange() - 0.25, 4.6);
-        int r = (int) Math.ceil(reach) + 1;
+        int r = (int) Math.ceil(reach) + 2;
         BlockPos base = BlockPos.containing(eye);
         BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
         List<BlockPos> out = new ArrayList<>(4);
@@ -882,6 +977,7 @@ public class Mining implements Macro {
                     if (!isAnnounced(firstSeen)) continue;      // not one the message was about
                     Long until = excludedUntil.get(key);
                     if (until != null && until > now) continue;
+                    pendingChests.putIfAbsent(key, now);          // remember it even if it can't be opened yet
                     Vec3 center = Vec3.atCenterOf(m);
                     if (center.distanceTo(eye) > reach) continue;
                     BlockHitResult hit = lv.clip(new ClipContext(
@@ -937,7 +1033,10 @@ public class Mining implements Macro {
         } else if (s.contains("CHEST LOCKPICKED")) {
             loot.onLockpicked(now);
             chestsLooted++;
-            if (lastClickKey != Long.MIN_VALUE) excludedUntil.put(lastClickKey, now + LOOTED_EXCLUDE_MS);
+            if (lastClickKey != Long.MIN_VALUE) {
+                excludedUntil.put(lastClickKey, now + LOOTED_EXCLUDE_MS);
+                pendingChests.remove(lastClickKey);
+            }
         }
     }
 
