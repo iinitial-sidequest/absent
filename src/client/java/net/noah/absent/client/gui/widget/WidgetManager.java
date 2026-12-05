@@ -146,19 +146,7 @@ public class WidgetManager {
 
         WIDGETS.add(new DropdownWidget("Method", Category.Mining, Arrays.asList("Forward", "Strafe"), "Forward")
                 .subCategory("Tuning")
-                .tooltip("Forward: W held most of the time with short A/D taps (how you dug for most of the recording). Strafe: A and D hand over to each other every loop. Applies on the next start."));
-        WIDGETS.add(new SliderWidget("Sweep Yaw (deg)", Category.Mining, 22f, 5f, 45f, 0.5f)
-                .subCategory("Tuning").configKey(() -> "Sweep Yaw (deg) v2")
-                .tooltip("How far the view swings left and right while digging. Above 25 you also strafe with the view (D while it sweeps right, A while it sweeps left); at 25 or below there is no strafing. Forward method."));
-        WIDGETS.add(new SliderWidget("Sweep Pitch (deg)", Category.Mining, 12f, 3f, 25f, 0.5f)
-                .subCategory("Tuning").configKey(() -> "Sweep Pitch (deg) v2")
-                .tooltip("How far the view swings up and down while digging."));
-        WIDGETS.add(new SliderWidget("Sweep Period (ms)", Category.Mining, 550f, 500f, 1500f, 10f)
-                .subCategory("Tuning").configKey(() -> "Sweep Period (ms) v2")
-                .tooltip("Time for one full camera loop. Your keys follow it."));
-        WIDGETS.add(new SliderWidget("Pitch Center (deg)", Category.Mining, -3f, -30f, 20f, 0.5f)
-                .subCategory("Tuning").configKey(() -> "Pitch Center (deg) v2")
-                .tooltip("The pitch the sweep is centred on (negative = slightly up)."));
+                .tooltip("Sets the whole sweep (view swing, loop time, keys), each measured from your recordings. Forward: W held most of the time, view swinging about 22 degrees. Strafe: view swinging about 35 degrees, A+W while it sweeps left and D while it sweeps right. Applies on the next start."));
         WIDGETS.add(new DoubleSliderWidget("Chest Reaction (ms)", Category.Mining, 400f, 950f, 100f, 2000f, 10f)
                 .subCategory("Tuning").configKey(() -> "Chest Reaction (ms) v2")
                 .tooltip("Delay between 'You uncovered a treasure chest!' and letting go of attack (and W/A/D). Lower = faster looting."));

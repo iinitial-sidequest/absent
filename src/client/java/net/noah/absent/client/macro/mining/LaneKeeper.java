@@ -6,43 +6,44 @@ import java.util.Random;
  * Keeps the dig on an invisible line (the lane), the way the recording does: the player's sideways
  * error stays around one block (std ~0.9, rarely past 3) over 200-block runs.
  *
- * The correction is STEERING (pure pursuit). The view's centre heading aims at a point {@link #LOOKAHEAD} blocks ahead
- *     ON the line, so the further off the line you are, the more the heading turns back toward it
- *     (atan(error / lookahead), capped). Because you walk toward where the view is centred, this pulls
- *     you back smoothly and cannot oscillate like a stiff proportional gain would.
+ * The correction is STEERING. The view's centre heading is offset from the lane heading so that the way the
+ * player actually TRAVELS points at a spot {@link #LOOKAHEAD} blocks ahead on the line (pure pursuit: the
+ * further off the line, the more the travel direction turns back toward it). The key mix of a sweep does not
+ * move you exactly where the view points (the strafe method travels several degrees off its view, and by a
+ * different amount at each amplitude), so the offset is learned from the measured travel direction: it keeps
+ * adding the difference between the wanted and the measured travel angle until they agree. That loop acts on a
+ * heading, not a position, so it settles instead of swinging.
  *
- * A very small integral term learns any steady sideways push (e.g. unbalanced strafing), and a tiny slow
- * wander keeps the heading from being machine-straight. No Minecraft dependencies.
+ * A tiny slow wander keeps the heading from being machine-straight. No Minecraft dependencies.
  */
 public final class LaneKeeper {
 
     /** Aim at a point this many blocks ahead on the line. */
     public static final double LOOKAHEAD = 7.0;
-    /** Largest steering offset from the lane heading, degrees. */
-    public static final double MAX_STEER = 9.0;
-    /** Learned-offset gain: degrees per block of error per tick. */
-    public static final double KI = 0.004;
-    /** Largest learned offset, degrees. */
-    public static final double MAX_BIAS = 4.0;
-    private double integral, steer, wander;
+    /** Largest travel angle asked for, degrees. */
+    public static final double MAX_PURSUIT = 14.0;
+    /** Learned offset: fraction of the heading error added per tick. */
+    public static final double KH = 0.012;
+    /** Largest offset from the lane heading, degrees. */
+    public static final double MAX_OFFSET = 35.0;
+    private double offset, steer, wander;
 
     /**
      * @param crossBlocks sideways distance from the lane line, positive = to the right of it
+     * @param travelDeg   measured travel direction relative to the lane (positive = drifting right), or NaN
      * @return yaw offset in degrees to add to the lane heading (positive = turn right)
      */
-    public double step(double crossBlocks, Random rnd) {
-        integral = Humanizer.clamp(integral + KI * crossBlocks, -MAX_BIAS, MAX_BIAS);
-
-        double pursuit = -Math.toDegrees(Math.atan2(crossBlocks, LOOKAHEAD));   // right of line -> turn left
-        double target = Humanizer.clamp(pursuit - integral, -MAX_STEER, MAX_STEER);
-        steer += (target - steer) * 0.08;                                        // ~0.6 s of smoothing
-
+    public double step(double crossBlocks, double travelDeg, Random rnd) {
+        double want = Humanizer.clamp(-Math.toDegrees(Math.atan2(crossBlocks, LOOKAHEAD)), -MAX_PURSUIT, MAX_PURSUIT);
+        if (!Double.isNaN(travelDeg)) {
+            offset = Humanizer.clamp(offset + KH * (want - travelDeg), -MAX_OFFSET, MAX_OFFSET);
+        }
+        steer += (offset - steer) * 0.08;                                        // ~0.6 s of smoothing
         wander = Humanizer.ouStep(rnd, wander, 0, 0.01, 1.0);                    // slow, small (~1 deg) heading wander
-
         return steer + wander;
     }
 
-    public double learnedOffsetDeg() { return -integral; }
+    public double learnedOffsetDeg() { return offset; }
 
-    public void reset() { integral = steer = wander = 0; }
+    public void reset() { offset = steer = wander = 0; }
 }
