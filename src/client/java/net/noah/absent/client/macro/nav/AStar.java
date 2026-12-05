@@ -68,6 +68,7 @@ public final class AStar {
         Map<Long, Node> nodes = new HashMap<>();
         PriorityQueue<Node> open = new PriorityQueue<>((a, b) -> a.f != b.f ? Double.compare(a.f, b.f) : Double.compare(a.h, b.h));
 
+        final int sy0 = sy;
         Node start = new Node(sx, sy, sz);
         start.h = heuristic(sx, sz, gx, gz) + vertical(sy, gy);
         start.f = start.h;
@@ -122,6 +123,8 @@ public final class AStar {
                     int fall = pass == NavCosts.INF ? -1 : w.fallDistance(hx, n.y, hz, jp.maxFall());
                     if (fall >= 1) {
                         int ty = n.y - fall;
+                        // never drop to a level the player cannot climb back from: that is how a detour ended in a pit
+                        if (gy != ANY_Y && ty < Math.min(sy0, gy) - Math.max(1, jp.maxRise())) continue;
                         double land = fall == 1 ? w.standingCost(hx, ty, hz) : (w.standable(hx, ty, hz) ? 0 : NavCosts.INF);
                         if (land != NavCosts.INF && bounds.ok(hx, ty, hz))
                             relax(nodes, open, n, hx, ty, hz,

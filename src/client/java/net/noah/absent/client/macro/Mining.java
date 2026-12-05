@@ -602,6 +602,7 @@ public class Mining implements Macro {
         setKey(o.keySprint, exec.sprint);
         setKey(o.keyJump, exec.jump);
         setKey(o.keyAttack, exec.attack);
+        edgeGuard(p, lv, mc);
         camera.setHuman(true);                  // human-style moves while walking round trouble
         camera.setTarget(exec.lookYaw, exec.lookPitch, exec.lookTau, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
         smoothTicks = 6;
@@ -874,6 +875,33 @@ public class Mining implements Macro {
             }
         }
         return steer;
+    }
+
+    /**
+     * Last line of defence against walking off a ledge by accident: when the next half block of movement would
+     * put any corner of the player over a drop of two or more blocks, and the route is not meant to drop there,
+     * crouch. Crouching cannot slip off an edge.
+     */
+    private void edgeGuard(LocalPlayer p, ClientLevel lv, Minecraft mc) {
+        if (exec == null || exec.leaving || !p.onGround()) return;
+        if (!(exec.forward || exec.left || exec.right || exec.back)) return;
+        Options o = mc.options;
+        double fwd = (exec.forward ? 1 : 0) - (exec.back ? 1 : 0), str = (exec.right ? 1 : 0) - (exec.left ? 1 : 0);
+        double yaw = Math.toRadians(p.getYRot());
+        double dx = -Math.sin(yaw) * fwd - Math.cos(yaw) * str, dz = Math.cos(yaw) * fwd - Math.sin(yaw) * str;
+        double len = Math.hypot(dx, dz);
+        if (len < 1e-6) return;
+        Vec3 v = p.getDeltaMovement();
+        double px = p.getX() + dx / len * 0.5 + v.x * 2, pz = p.getZ() + dz / len * 0.5 + v.z * 2;
+        int by = Mth.floor(p.getY() + 0.01);
+        NavWorld nav = new NavWorld(lv);
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                int cx = Mth.floor(px + 0.3 * sx), cz = Mth.floor(pz + 0.3 * sz);
+                if (!nav.passable(cx, by, cz) || !nav.passable(cx, by + 1, cz)) continue;     // a wall, not a drop
+                if (nav.fallDistance(cx, by, cz, 1) < 0) { setKey(o.keyShift, true); return; }
+            }
+        }
     }
 
     private void stopRoute(Minecraft mc) {
