@@ -30,6 +30,7 @@ import net.noah.absent.client.macro.nav.AStar;
 import net.noah.absent.client.macro.nav.JumpProfile;
 import net.noah.absent.client.macro.nav.NavWorld;
 import net.noah.absent.client.macro.nav.PathExecutor;
+import net.noah.absent.client.macro.nav.Unminable;
 import net.minecraft.util.Mth;
 
 import java.util.ArrayDeque;
@@ -103,7 +104,9 @@ public class Mining implements Macro {
 
     // Measured sweep shapes (see SweepModel).
     private static final double FWD_YAW = 22.0, FWD_PITCH = 12.0, FWD_PERIOD_MS = 550.0, FWD_LEAD = 79.0;
-    private static final double STR_YAW = 24.8, STR_PITCH = 13.0, STR_PERIOD_MS = 866.0, STR_LEAD = 76.0;
+    // Strafe sweep re-measured in the 2026-12-04 Player recording (38 windows): yaw 34.6 deg, pitch 16.5 deg, cycle 0.89 s
+    // (the earlier 24.8 / 13.0 dug a 3.2-block tunnel where the player digs 5.5).
+    private static final double STR_YAW = 34.6, STR_PITCH = 16.5, STR_PERIOD_MS = 866.0, STR_LEAD = 76.0;
 
     // ── Settings (looked up on start) ─────────────────────────────────────────
 
@@ -147,6 +150,19 @@ public class Mining implements Macro {
     private long navTriggerAt = -1, navResumeAt = -1;
     /** How far along the lane (blocks) a route aims, so it comes back to the lane after the trouble. */
     private static final double NAV_GOAL_AHEAD = 10.0;
+    /**
+     * Goals tried in turn, nearest first. Structures here are often wider than 10 blocks (the recorded detours
+     * walk about 34 blocks to make 23), so a goal that sits inside one must not end the search.
+     */
+    private static final double[] NAV_GOAL_LADDER = {NAV_GOAL_AHEAD, 18.0, 28.0};
+    /** How far back along the lane a route may go to get round something (backtracking), and how far to the side. */
+    private static final double NAV_BACKTRACK = 12.0;
+    private static final int NAV_MIN_LATERAL = 14;
+    /** Attacking one block this long without it breaking means it will not break here (ore and stone take 0.05-0.15 s). */
+    private static final long STALL_MS = 350;
+    private BlockPos stallPos;
+    private net.minecraft.world.level.block.Block stallBlock;
+    private long stallSince;
     /** The recording drops 3-8 blocks into pits and climbs back to the working level; plan within this range. */
     private static final int NAV_DEPTH = 12;
     /** Off the working level this long (s) without getting back is a real failure. */
@@ -436,6 +452,35 @@ public class Mining implements Macro {
         setKey(o.keyRight, move && !clearing && sweep.keyD());
         setKey(o.keyAttack, loot.wantAttack());
         setKey(o.keyUse,    loot.wantUse());
+        trackStall(mc, lv, now, loot.wantAttack());
+    }
+
+    /**
+     * Watches the block under the crosshair while attacking. If one block is attacked for {@link #STALL_MS}
+     * without breaking it is remembered as undiggable ({@link Unminable}); the planner then treats it as a wall and
+     * the macro goes round it instead of hammering at it. Blocks that do break count in their favour.
+     */
+    private void trackStall(Minecraft mc, ClientLevel lv, long now, boolean attacking) {
+        if (stallPos != null && lv.getBlockState(stallPos).isAir()) {       // it broke
+            if (stallBlock != null) Unminable.broke(stallBlock);
+            stallPos = null;
+        }
+        if (!attacking || !(mc.hitResult instanceof BlockHitResult hit) || hit.getType() != HitResult.Type.BLOCK) {
+            stallPos = null;
+            return;
+        }
+        BlockPos pos = hit.getBlockPos();
+        var st = lv.getBlockState(pos);
+        if (st.isAir() || st.is(Blocks.CHEST) || Unminable.refused(pos, st)) { stallPos = null; return; }
+        if (!pos.equals(stallPos)) {
+            stallPos = pos.immutable();
+            stallBlock = st.getBlock();
+            stallSince = now;
+        } else if (now - stallSince >= STALL_MS) {
+            Unminable.strike(pos, st);
+            stallPos = null;
+            navTriggerAt = -1;                                              // re-plan right away round the new wall
+        }
     }
 
     /** Gain the camera spring loses at the sweep frequency, as a boost factor (about 1.1 at 0.55 s). */
@@ -457,19 +502,24 @@ public class Mining implements Macro {
         int goalY = Mth.floor(startY + 0.01);               // the level the dig works at
         double[] f = AimMath.laneForward(laneYaw), r = AimMath.laneRight(laneYaw);
         double along = (p.getX() - startX) * f[0] + (p.getZ() - startZ) * f[1];
-        double goalAlong = along + NAV_GOAL_AHEAD;
-        int gx = Mth.floor(startX + f[0] * goalAlong), gz = Mth.floor(startZ + f[1] * goalAlong);
-        int maxLat = Math.max(8, (int) readSlider(w_detour, 3) * 3);
-
-        AStar.Bounds bounds = (x, y, z) -> {
-            double ax = (x + 0.5 - startX) * f[0] + (z + 0.5 - startZ) * f[1];
-            double lat = (x + 0.5 - startX) * r[0] + (z + 0.5 - startZ) * r[1];
-            return Math.abs(lat) <= maxLat && ax >= along - 3 && ax <= goalAlong + 4
-                    && y >= Math.min(sy, goalY) - NAV_DEPTH && y <= Math.max(sy, goalY) + 3;
-        };
-        AStar.Result res = AStar.find(new NavWorld(lv), sx, sy, sz, gx, gz, goalY, JumpProfile.of(p),   // Jump Boost: climbs higher, falls further
-                readToggle(w_jump, true), bounds, 9000);
-        if (res == null || res.steps().size() < 2) {
+        int maxLat = Math.max(NAV_MIN_LATERAL, (int) readSlider(w_detour, 3) * 3);
+        NavWorld nav = new NavWorld(lv);                    // one cache for every attempt
+        JumpProfile jp = JumpProfile.of(p);                 // Jump Boost: climbs higher, falls further
+        AStar.Result res = null;
+        for (double ahead : NAV_GOAL_LADDER) {
+            final double goalAlong = along + ahead;
+            int gx = Mth.floor(startX + f[0] * goalAlong), gz = Mth.floor(startZ + f[1] * goalAlong);
+            AStar.Bounds bounds = (x, y, z) -> {
+                double ax = (x + 0.5 - startX) * f[0] + (z + 0.5 - startZ) * f[1];
+                double lat = (x + 0.5 - startX) * r[0] + (z + 0.5 - startZ) * r[1];
+                return Math.abs(lat) <= maxLat && ax >= along - NAV_BACKTRACK && ax <= goalAlong + 4
+                        && y >= Math.min(sy, goalY) - NAV_DEPTH && y <= Math.max(sy, goalY) + 3;
+            };
+            AStar.Result r2 = AStar.find(nav, sx, sy, sz, gx, gz, goalY, jp, readToggle(w_jump, true), bounds, 14000);
+            if (r2 != null && r2.steps().size() >= 2 && (res == null || r2.complete())) res = r2;
+            if (r2 != null && r2.complete()) break;
+        }
+        if (res == null) {
             fail("No way around the obstacle ahead.");
             return false;
         }
@@ -666,7 +716,8 @@ public class Mining implements Macro {
         var st = lv.getBlockState(pos);
         return !st.isAir() && !st.is(Blocks.CHEST)
                 && !st.getCollisionShape(lv, pos).isEmpty()
-                && st.getDestroySpeed(lv, pos) >= 0;
+                && st.getDestroySpeed(lv, pos) >= 0
+                && !Unminable.refused(pos, st);
     }
 
     private static boolean isSolid(ClientLevel lv, BlockPos pos) {
