@@ -32,6 +32,7 @@ import net.noah.absent.client.macro.nav.NavWorld;
 import net.noah.absent.client.macro.nav.PathExecutor;
 import net.noah.absent.client.macro.nav.Unminable;
 import net.minecraft.util.Mth;
+import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -142,7 +143,7 @@ public class Mining implements Macro {
     private int laneDir = 1;                   // +1 along the first heading, -1 back
     private int lanesDone;
     private double yaw0, sx0, sz0, f0x, f0z, s0x, s0z;
-    private double uLo, uHi, vHi, segLen;
+    private double uLo, uHi, vHi, segLen, laneU0;
     private final LaneKeeper laneKeeper = new LaneKeeper();
     private final ArrayDeque<double[]> laneTrack = new ArrayDeque<>();
     private long lastSteerAt;
@@ -867,7 +868,7 @@ public class Mining implements Macro {
      */
     private void setupSerpentine(LocalPlayer p) {
         serpentine = readToggle(w_serpentine, true);
-        segment = 0; laneDir = 1; lanesDone = 0;
+        segment = 0; laneDir = 1; lanesDone = 0; laneU0 = 0;
         yaw0 = laneYaw; sx0 = p.getX(); sz0 = p.getZ();
         double[] f = AimMath.laneForward(yaw0), r = AimMath.laneRight(yaw0);
         f0x = f[0]; f0z = f[1];
@@ -900,6 +901,12 @@ public class Mining implements Macro {
         double spacing = readSlider(w_spacing, 6.8);
         if (segment == 0) {
             boolean end = laneDir > 0 ? u >= uHi : u <= uLo;
+            if (!end && Math.abs(u - laneU0) >= 20 && boundaryAhead(p)) {
+                // the edge of the area (bedrock / barrier) is just ahead: this is where the lane ends. Remember it so the
+                // next lanes end at the same place.
+                if (laneDir > 0) uHi = Math.min(uHi, u); else uLo = Math.max(uLo, u);
+                end = true;
+            }
             if (!end || exec != null || hopPhase != 0 || loot.looting()) return true;
             if (v + spacing > vHi + 0.5) {
                 finish("Area finished after " + (lanesDone + 1) + " lanes.");
@@ -913,12 +920,36 @@ public class Mining implements Macro {
             double along = (p.getX() - startX) * s0x + (p.getZ() - startZ) * s0z;
             if (along < segLen || exec != null || hopPhase != 0 || loot.looting()) return true;
             segment = 0;
+            laneU0 = (p.getX() - sx0) * f0x + (p.getZ() - sz0) * f0z;
             laneDir = -laneDir;
             lanesDone++;
             laneYaw = laneDir > 0 ? yaw0 : yaw0 + 180.0;
             beginSegment(p, now);
         }
         return true;
+    }
+
+    /** True when an unbreakable wall (bedrock, barrier) closes the tunnel two to five blocks ahead. */
+    private boolean boundaryAhead(LocalPlayer p) {
+        var level = p.level();
+        double[] f = AimMath.laneForward(laneYaw), r = AimMath.laneRight(laneYaw);
+        int y = Mth.floor(p.getY() + 0.01);
+        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+        for (int k = 2; k <= 5; k++) {
+            int walled = 0;
+            for (int l = -1; l <= 1; l++) {
+                int x = Mth.floor(p.getX() + f[0] * k + r[0] * l), z = Mth.floor(p.getZ() + f[1] * k + r[1] * l);
+                boolean wall = false;
+                for (int dy = 0; dy <= 1 && !wall; dy++) {
+                    m.set(x, y + dy, z);
+                    BlockState st = level.getBlockState(m);
+                    wall = !st.isAir() && st.getDestroySpeed(level, m) < 0;
+                }
+                if (wall) walled++;
+            }
+            if (walled >= 2) return true;
+        }
+        return false;
     }
 
     private void beginSegment(LocalPlayer p, long now) {
