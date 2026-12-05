@@ -47,8 +47,18 @@ public final class Unminable {
         if (n >= BREAKS_TO_TRUST) { blocks.remove(b); strikes.remove(b); }
     }
 
+    /** Glass of every colour and its panes never break on the server (seen in the recording), so skip them from the start. */
+    private static final Map<Block, Boolean> glassCache = new HashMap<>();
+
+    private static boolean neverBreaks(BlockState st) {
+        return glassCache.computeIfAbsent(st.getBlock(), b -> {
+            String path = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(b).getPath();
+            return path.endsWith("glass") || path.endsWith("glass_pane");
+        });
+    }
+
     public static synchronized boolean refused(int x, int y, int z, BlockState st) {
-        return positions.contains(BlockPos.asLong(x, y, z)) || blocks.contains(st.getBlock());
+        return positions.contains(BlockPos.asLong(x, y, z)) || blocks.contains(st.getBlock()) || neverBreaks(st);
     }
 
     public static boolean refused(BlockPos pos, BlockState st) {
