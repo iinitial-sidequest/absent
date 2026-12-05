@@ -8,6 +8,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.noah.absent.client.macro.mining.AimMath;
+import net.noah.absent.client.macro.nav.Unminable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -266,6 +267,7 @@ public final class PathPlanner {
             if (st.getFluidState().is(FluidTags.WATER)) { cost += WATER_COST; continue; }
             if (!st.getCollisionShape(lv, m).isEmpty()) {
                 if (st.getDestroySpeed(lv, m) < 0) return INF;      // bedrock, barrier: cannot be dug through
+                if (Unminable.refused(x, y + dy, z, st)) return INF; // glass, dirt...: attacked before and it never broke
                 cost += MINE_COST;
             }
         }

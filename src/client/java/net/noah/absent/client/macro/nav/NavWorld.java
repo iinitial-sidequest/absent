@@ -43,7 +43,7 @@ public final class NavWorld {
             if (liquid) f |= LIQUID;
             if (collides) {
                 f |= SOLID;
-                if (st.getDestroySpeed(level, m) < 0 || st.is(Blocks.CHEST)) f |= UNBREAK;
+                if (st.getDestroySpeed(level, m) < 0 || st.is(Blocks.CHEST) || Unminable.refused(x, y, z, st)) f |= UNBREAK;
             } else if (!hazard && !liquid) {
                 f |= PASS;
             }
