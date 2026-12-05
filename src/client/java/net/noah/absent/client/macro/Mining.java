@@ -80,6 +80,7 @@ public class Mining implements Macro {
      * and the first click goes out ~0.16 s after attack is released (as in the recording). Going back to the
      * sweep after a click is just as quick (the recording's sweep resumes ~0.1 s after the click).
      */
+    private static final double PITCH_CENTER = -3.0;      // degrees; the sweep is centred slightly above level
     private static final double AIM_TAU = 0.035;
     private static final double RETURN_TAU = 0.05;
     private static final double START_TAU = 0.12;
@@ -94,7 +95,6 @@ public class Mining implements Macro {
      */
     private static final double SWEEP_LEAD_SEC = CameraFilter.TICK_SEC + 2 * SWEEP_TAU;
     /** While locked on a chest the sweep keeps a small residual wobble (fraction of its amplitude). */
-    private static final double LOOT_WOBBLE = 0.04;
 
     private static final long CLICK_RETRY_MS = 900;
     private static final long LOOTED_EXCLUDE_MS = 5000;
@@ -114,7 +114,6 @@ public class Mining implements Macro {
     private SliderWidget       w_stuckSec, w_maxYChange, w_laneLength, w_spacing, w_zoneSize;
     private ToggleWidget       w_serpentine, w_wholeHollows;
     private DropdownWidget     w_stepSide;
-    private SliderWidget       w_sweepYaw, w_sweepPitch, w_sweepPeriod, w_pitchCenter;
     private DoubleSliderWidget w_reaction, w_clickDelay;
     private DropdownWidget     w_method;
     private ToggleWidget       w_avoid, w_clear, w_jump;
@@ -145,6 +144,8 @@ public class Mining implements Macro {
     private double yaw0, sx0, sz0, f0x, f0z, s0x, s0z;
     private double uLo, uHi, vHi, segLen;
     private final LaneKeeper laneKeeper = new LaneKeeper();
+    private final ArrayDeque<double[]> laneTrack = new ArrayDeque<>();
+    private long lastSteerAt;
     private double pitchDrift;
 
     // route planning and obstacle clearing
@@ -212,6 +213,8 @@ public class Mining implements Macro {
     // chest handling
     private BlockPos targetChest;
     private Vec3 aimOffset;          // set whenever a target is chosen
+    private Vec3 aimPoint;           // the spot on the chest the view is on
+    private long aimPickedAt;
     private final Map<Long, Long> excludedUntil = new HashMap<>();
     /** When each chest block was first noticed (ms on the macro clock). */
     private final Map<Long, Long> chestFirstSeen = new HashMap<>();
@@ -419,13 +422,13 @@ public class Mining implements Macro {
         }
         if (exec != null) { walkRoute(p, lv, mc, now, (trouble || belowLevel) && recallTarget == Long.MIN_VALUE); return; }
         if (now < navResumeAt) { refocus(p, mc); return; }
-        camera.setHuman(false);                 // digging and looting keep the tight spring
+        camera.setHuman(loot.looting() && targetChest != null);   // looking at a chest moves like a hand; digging keeps the tight spring
 
         double steer = steerLane(p, now);
         sweep.step(TICK_SEC);
 
         double yawC   = laneYaw + steer;
-        double pitchC = Humanizer.clamp(readSlider(w_pitchCenter, -3.0) + pitchDrift, -40, 25);
+        double pitchC = Humanizer.clamp(PITCH_CENTER + pitchDrift, -40, 25);
         // The camera runs a little behind its goal (see SWEEP_LEAD_SEC), so aim at where the sweep will be, and
         // boost it slightly to cancel the spring's amplitude loss so the on-screen swing equals the setting.
         double comp = ampCompensation(sweep.periodSec());
@@ -450,13 +453,17 @@ public class Mining implements Macro {
         double desYaw = sweepYaw, desPitch = sweepPitch, tau = SWEEP_TAU;
         if (loot.looting() && targetChest != null) {
             Vec3 eye = p.getEyePosition();
-            Vec3 aim = Vec3.atCenterOf(targetChest).add(0, -0.05, 0).add(aimOffset);
+            // Aim at a spot on the chest that the view can really see (a wall or another block in front of part of it
+            // would leave the crosshair on the wrong block and the click would never go out). If the crosshair is
+            // not on the chest after a moment, pick another spot instead of staring at the same one.
+            if (aimPoint == null || (!onChest && !loot.wantUse() && now - aimPickedAt > 350)) {
+                aimPoint = chooseAim(p, lv, targetChest);
+                aimPickedAt = now;
+            }
+            Vec3 aim = aimPoint;
             double dx = aim.x - eye.x, dy = aim.y - eye.y, dz = aim.z - eye.z;
-            // Hold the aim steady while the click is going out: the key press set now is processed by the
-            // game next tick, and it must still find the crosshair on the chest.
-            double wobble = loot.wantUse() ? 0.0 : LOOT_WOBBLE;
-            desYaw   = AimMath.yawTo(dx, dz)        + wobble * sweep.yawOffset();
-            desPitch = AimMath.pitchTo(dx, dy, dz)  + wobble * sweep.pitchOffset();
+            desYaw   = AimMath.yawTo(dx, dz);
+            desPitch = AimMath.pitchTo(dx, dy, dz);
             tau = AIM_TAU * (0.85 + 0.3 * rnd.nextDouble());
             smoothTicks = 5;                       // ~0.25 s of quick easing back onto the sweep afterwards
             smoothTau = RETURN_TAU;
@@ -632,7 +639,7 @@ public class Mining implements Macro {
         releaseKey(o.keyUp);
         releaseKey(o.keyLeft);
         releaseKey(o.keyRight);
-        double pitchC = Humanizer.clamp(readSlider(w_pitchCenter, -3.0), -40, 25);
+        double pitchC = Humanizer.clamp(PITCH_CENTER, -40, 25);
         camera.setHuman(true);
         camera.setTarget(laneYaw, pitchC, RETURN_TAU * 1.5, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
     }
@@ -952,7 +959,18 @@ public class Mining implements Macro {
         double cross = (p.getX() - startX) * right[0] + (p.getZ() - startZ) * right[1]
                 - planner.offset();   // + = right of the planned line (the lane, or the detour around trouble)
         pitchDrift = Humanizer.ouStep(rnd, pitchDrift, 0, 0.005, 2.0);
-        double steer = laneKeeper.step(cross, rnd);
+        double[] fwdv = AimMath.laneForward(laneYaw);
+        double along = (p.getX() - startX) * fwdv[0] + (p.getZ() - startZ) * fwdv[1];
+        if (now - lastSteerAt > 300) laneTrack.clear();         // a gap (route, loot, turn): start measuring afresh
+        lastSteerAt = now;
+        laneTrack.addLast(new double[]{along, cross});
+        while (laneTrack.size() > 41) laneTrack.pollFirst();
+        double travel = Double.NaN;                              // where we really travel, relative to the lane, over ~2 s
+        if (laneTrack.size() > 40) {
+            double[] o = laneTrack.peekFirst();
+            if (along - o[0] > 2.0) travel = Math.toDegrees(Math.atan2(cross - o[1], along - o[0]));
+        }
+        double steer = laneKeeper.step(cross, travel, rnd);
         // Just past an obstacle the player is usually off the lane. The gentle lane keeper (9 deg max) would take
         // dozens of blocks to rejoin it, so aim at a point close on the line, up to 40 deg, until back within ~0.6 blocks.
         if (now < recoverUntil) {
@@ -1122,8 +1140,24 @@ public class Mining implements Macro {
             double d = AimMath.poseDistance(p.getYRot(), p.getXRot(), AimMath.yawTo(dx, dz), AimMath.pitchTo(dx, dy, dz));
             if (d < best) { best = d; targetChest = c; }
         }
+        aimPoint = null;
         // Aim somewhere on the chest, not always dead centre.
         aimOffset = new Vec3((rnd.nextDouble() - 0.5) * 0.30, (rnd.nextDouble() - 0.6) * 0.22, (rnd.nextDouble() - 0.5) * 0.30);
+    }
+
+    /** A point on the chest, near where a hand would aim, that a ray from the eye really hits (not a block in front of it). */
+    private Vec3 chooseAim(LocalPlayer p, ClientLevel lv, BlockPos chest) {
+        Vec3 eye = p.getEyePosition();
+        Vec3 ctr = Vec3.atCenterOf(chest);
+        for (int i = 0; i < 16; i++) {
+            Vec3 t = i == 0 ? ctr.add(0, -0.05, 0).add(aimOffset)
+                    : i == 1 ? ctr
+                    : ctr.add((rnd.nextDouble() - 0.5) * 0.6, (rnd.nextDouble() - 0.5) * 0.55, (rnd.nextDouble() - 0.5) * 0.6);
+            Vec3 end = eye.add(t.subtract(eye).normalize().scale(6.0));
+            BlockHitResult h = lv.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, p));
+            if (h.getType() == HitResult.Type.BLOCK && h.getBlockPos().equals(chest)) return t;
+        }
+        return ctr;
     }
 
     /** True when the game's own crosshair is on one of the clickable chests. */
@@ -1210,10 +1244,6 @@ public class Mining implements Macro {
         w_jump         = find(ToggleWidget.class,       "Jump Gaps",             "General");
         w_detour       = find(SliderWidget.class,       "Max Detour (blocks)",   "General");
         w_method       = find(DropdownWidget.class,     "Method",                "Tuning");
-        w_sweepYaw     = find(SliderWidget.class,       "Sweep Yaw (deg)",       "Tuning");
-        w_sweepPitch   = find(SliderWidget.class,       "Sweep Pitch (deg)",     "Tuning");
-        w_sweepPeriod  = find(SliderWidget.class,       "Sweep Period (ms)",     "Tuning");
-        w_pitchCenter  = find(SliderWidget.class,       "Pitch Center (deg)",    "Tuning");
         w_reaction     = find(DoubleSliderWidget.class, "Chest Reaction (ms)",   "Tuning");
         w_clickDelay   = find(DoubleSliderWidget.class, "First Click Delay (ms)", "Tuning");
         w_mouseStep    = find(ToggleWidget.class,       "Mouse Step Rotation",   "Tuning");
@@ -1221,26 +1251,22 @@ public class Mining implements Macro {
 
     /** Pushes the current slider values into the models (so tuning works while running). */
     private void applySettings() {
-        // The sliders are expressed in the Forward method's units. The Strafe method uses its own measured
-        // shape, scaled by how far each slider is from the Forward default.
         boolean forward = w_method == null || !"Strafe".equals(w_method.getCurrent());
-        double yawS    = readSlider(w_sweepYaw,    FWD_YAW);
-        double pitchS  = readSlider(w_sweepPitch,  FWD_PITCH);
-        double periodS = readSlider(w_sweepPeriod, FWD_PERIOD_MS);
         if (sweep == null) sweepParams.forward = forward;      // the method is fixed once the macro is running
+        // Everything about the sweep comes from the method: Forward and Strafe each have their own measured shape.
         if (sweepParams.forward) {
-            sweepParams.yawAmpDeg    = yawS;
-            sweepParams.pitchAmpDeg  = pitchS;
-            sweepParams.periodSec    = periodS / 1000.0;
+            sweepParams.yawAmpDeg    = FWD_YAW;
+            sweepParams.pitchAmpDeg  = FWD_PITCH;
+            sweepParams.periodSec    = FWD_PERIOD_MS / 1000.0;
             sweepParams.pitchLeadDeg = FWD_LEAD;
+            sweepParams.strafe       = false;
         } else {
-            sweepParams.yawAmpDeg    = STR_YAW * yawS / FWD_YAW;
-            sweepParams.pitchAmpDeg  = STR_PITCH * pitchS / FWD_PITCH;
-            sweepParams.periodSec    = STR_PERIOD_MS * periodS / FWD_PERIOD_MS / 1000.0;
+            sweepParams.yawAmpDeg    = STR_YAW;
+            sweepParams.pitchAmpDeg  = STR_PITCH;
+            sweepParams.periodSec    = STR_PERIOD_MS / 1000.0;
             sweepParams.pitchLeadDeg = STR_LEAD;
+            sweepParams.strafe       = true;
         }
-        // Strafing (D while the view sweeps right, A while it sweeps left) only when the sweep yaw is above 25.
-        sweepParams.strafe = yawS > 25.0;
         if (w_reaction != null) {
             lootCfg.reactP10 = w_reaction.getMinValue();
             lootCfg.reactP90 = Math.max(w_reaction.getMaxValue(), w_reaction.getMinValue() + 1);

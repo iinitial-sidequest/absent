@@ -53,14 +53,14 @@ public final class SweepModel {
     }
 
     // ── STRAFE method: A/D handover ───────────────────────────────────────────────────────────
-    private static final double H1_MEAN = 156, H_SIGMA = 34;      // A released / D pressed
-    private static final double H2_MEAN = 335;                    // D released / A pressed
+    private static final double H1_MEAN = 169, H_SIGMA = 34;      // A released / D pressed (second recording: 169; first: 156)
+    private static final double H2_MEAN = 350;                    // D released / A pressed (second recording: 350; first: 335)
     private static final double[] OFF_PROBS      = {0, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 1.0};
-    private static final double[] OFF_D_DOWN_MS  = {-45, -27, -19, 0, 24, 45, 75, 105, 165};      // D down after A up
-    private static final double[] OFF_A_DOWN_MS  = {-295, -215, -165, -92, -24, 15, 65, 105, 165};  // A down after D up
+    private static final double[] OFF_D_DOWN_MS  = {-200, -60, -45, -25, 0, 10, 40, 55, 250};   // D down after A up (second recording, smoothed)
+    private static final double[] OFF_A_DOWN_MS  = {-250, -100, -90, -45, 0, 5, 45, 55, 250};   // A down after D up (second recording, smoothed)
     private static final double[] W_PROBS    = {0, 0.10, 0.25, 0.50, 0.75, 0.90, 1.0};
-    private static final double[] X1_WDOWN_MS = {-183, -83, 4, 148, 217, 297, 397};   // A down minus W down
-    private static final double[] X2_WUP_MS   = {-97, -47, 26, 88, 273, 373, 493};   // A up minus W up
+    private static final double[] X1_WDOWN_MS = {-250, -60, 0, 50, 100, 150, 500};   // A down minus W down (second recording)
+    private static final double[] X2_WUP_MS   = {-300, -55, -40, 0, 10, 147, 500};   // A up minus W up (second recording)
 
     // ── FORWARD method (all measured on the recording) ────────────────────────────────────────
     /** W hold / release times, seconds: median / p10 / p90. */
