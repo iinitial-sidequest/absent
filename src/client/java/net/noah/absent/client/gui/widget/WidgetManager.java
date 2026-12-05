@@ -102,6 +102,25 @@ public class WidgetManager {
         WIDGETS.add(new SliderWidget("Lane Length (blocks)", Category.Mining, 0f, 0f, 500f, 10f)
                 .subCategory("General")
                 .tooltip("Stops after digging this far along the lane. 0 = keep going until something stops it."));
+        ToggleWidget serpentine = register(new ToggleWidget("Serpentine Lanes", Category.Mining, true)
+                .subCategory("General")
+                .tooltip("At the end of a lane, digs sideways one lane spacing, turns round and digs back, until the area is finished."));
+        WIDGETS.add(new SliderWidget("Lane Spacing (blocks)", Category.Mining, 6.8f, 3f, 12f, 0.1f)
+                .subCategory("General")
+                .visibleWhen("miningSerpentine", serpentine::isEnabled)
+                .tooltip("Distance between lanes. Your recording: 6.2 to 7.8 (median 6.8) with a tunnel about 5.5 wide."));
+        WIDGETS.add(new SliderWidget("Zone Size (blocks)", Category.Mining, 600f, 100f, 624f, 10f)
+                .subCategory("General")
+                .visibleWhen("miningSerpentine", serpentine::isEnabled)
+                .tooltip("Size of the square you work in, counted from where you start (a set Lane Length shortens the lanes). Ignored by Whole Hollows."));
+        WIDGETS.add(new ToggleWidget("Whole Hollows", Category.Mining, false)
+                .subCategory("General")
+                .visibleWhen("miningSerpentine", serpentine::isEnabled)
+                .tooltip("Work across the whole Crystal Hollows (x and z 202 to 824) instead of one zone."));
+        WIDGETS.add(new DropdownWidget("Step Side", Category.Mining, Arrays.asList("Right", "Left"), "Right")
+                .subCategory("General")
+                .visibleWhen("miningSerpentine", serpentine::isEnabled)
+                .tooltip("Which side of your starting heading the next lanes are dug on."));
         ToggleWidget avoidHazards = register(new ToggleWidget("Avoid Hazards", Category.Mining, true)
                 .subCategory("General")
                 .tooltip("Watches the blocks ahead. At a drop, a gap, lava, fire, cactus or an unbreakable block it stops digging, looks where it is going and path-finds round it (walking, jumping, digging if needed), then goes back to the lane. Stops if there is no way."));

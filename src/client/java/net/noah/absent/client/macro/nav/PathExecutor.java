@@ -36,6 +36,8 @@ public final class PathExecutor {
     public boolean forward, sprint, jump, attack;
     /** Crouch while an edge is next to the player or the next block, so the walk cannot slip off it. */
     public boolean sneak;
+    /** True while the current step deliberately leaves the ground (a drop or a jump across a gap). */
+    public boolean leaving;
     /** Strafe and back keys. Flat steps are walked with W plus A/D (see {@link #laneYaw}), not by turning to face every block. */
     public boolean left, right, back;
     /**
@@ -70,6 +72,7 @@ public final class PathExecutor {
 
     public Status tick(LocalPlayer p, ClientLevel lv, long now) {
         forward = sprint = jump = attack = sneak = left = right = back = false;
+        leaving = false;
         int last = path.size() - 1;
         if (last < 1) return Status.DONE;
 
@@ -117,6 +120,7 @@ public final class PathExecutor {
 
         // ── where to look ────────────────────────────────────────────────────
         MoveType mt = to.move();
+        leaving = mt == MoveType.DESCEND || mt == MoveType.PARKOUR;
         boolean flat = mt == MoveType.TRAVERSE || mt == MoveType.DIAGONAL;
         // The player walks where the view points, so the view must follow the route, not a far-off spot: staring at
         // a distant target cuts corners and walks off ledges. Near an edge it looks at the very next block, and it

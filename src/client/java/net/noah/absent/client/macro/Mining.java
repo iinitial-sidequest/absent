@@ -111,7 +111,9 @@ public class Mining implements Macro {
     // ── Settings (looked up on start) ─────────────────────────────────────────
 
     private ToggleWidget       w_stopHurt, w_stopStuck, w_snapCardinal, w_alertSound, w_mouseStep;
-    private SliderWidget       w_stuckSec, w_maxYChange, w_laneLength;
+    private SliderWidget       w_stuckSec, w_maxYChange, w_laneLength, w_spacing, w_zoneSize;
+    private ToggleWidget       w_serpentine, w_wholeHollows;
+    private DropdownWidget     w_stepSide;
     private SliderWidget       w_sweepYaw, w_sweepPitch, w_sweepPeriod, w_pitchCenter;
     private DoubleSliderWidget w_reaction, w_clickDelay;
     private DropdownWidget     w_method;
@@ -133,6 +135,15 @@ public class Mining implements Macro {
     private ClientLevel startLevel;
     private double startX, startY, startZ;
     private double laneYaw;
+
+    // serpentine lanes: dig a lane, a short connector sideways, then the next lane the other way
+    private static final double HOLLOWS_MIN = 202, HOLLOWS_MAX = 824;   // the Crystal Hollows span 624 blocks in x and z
+    private boolean serpentine;
+    private int segment;                       // 0 = lane, 1 = connector to the next lane
+    private int laneDir = 1;                   // +1 along the first heading, -1 back
+    private int lanesDone;
+    private double yaw0, sx0, sz0, f0x, f0z, s0x, s0z;
+    private double uLo, uHi, vHi, segLen;
     private final LaneKeeper laneKeeper = new LaneKeeper();
     private double pitchDrift;
 
@@ -246,6 +257,7 @@ public class Mining implements Macro {
         startZ = p.getZ();
         double yaw = p.getYRot();
         laneYaw = readToggle(w_snapCardinal, true) ? Math.rint(yaw / 90.0) * 90.0 : yaw;
+        setupSerpentine(p);
         laneKeeper.reset();
         pitchDrift = 0;
         planner.reset();
@@ -602,6 +614,7 @@ public class Mining implements Macro {
         setKey(o.keySprint, exec.sprint);
         setKey(o.keyJump, exec.jump);
         setKey(o.keyAttack, exec.attack);
+        edgeGuard(p, lv, mc);
         camera.setHuman(true);                  // human-style moves while walking round trouble
         camera.setTarget(exec.lookYaw, exec.lookPitch, exec.lookTau, System.nanoTime() * 1e-9, p.getYRot(), p.getXRot());
         smoothTicks = 6;
@@ -810,13 +823,17 @@ public class Mining implements Macro {
         } else {
             offLevelSince = -1;
         }
-        double laneLen = readSlider(w_laneLength, 0);
-        if (laneLen > 0) {
-            double[] fwd = AimMath.laneForward(laneYaw);
-            double along = (p.getX() - startX) * fwd[0] + (p.getZ() - startZ) * fwd[1];
-            if (along >= laneLen) {
-                finish("Lane complete (" + (int) laneLen + " blocks).");
-                return false;
+        if (serpentine) {
+            if (!advanceLane(p, nowMs())) return false;
+        } else {
+            double laneLen = readSlider(w_laneLength, 0);
+            if (laneLen > 0) {
+                double[] fwd = AimMath.laneForward(laneYaw);
+                double along = (p.getX() - startX) * fwd[0] + (p.getZ() - startZ) * fwd[1];
+                if (along >= laneLen) {
+                    finish("Lane complete (" + (int) laneLen + " blocks).");
+                    return false;
+                }
             }
         }
         if (readToggle(w_stopStuck, true)) {
@@ -832,6 +849,79 @@ public class Mining implements Macro {
             }
         }
         return true;
+    }
+
+    // ── Serpentine lanes ──────────────────────────────────────────────────────
+
+    /**
+     * Fixes the working area for this run. Lane coordinates: u runs along the first heading, v sideways toward
+     * the side the lanes step to. Zone: a square of "Zone Size" blocks starting where the macro starts (a lane is
+     * "Lane Length" long if set). Whole Hollows: the full 624 x 624 span of the Crystal Hollows instead.
+     */
+    private void setupSerpentine(LocalPlayer p) {
+        serpentine = readToggle(w_serpentine, true);
+        segment = 0; laneDir = 1; lanesDone = 0;
+        yaw0 = laneYaw; sx0 = p.getX(); sz0 = p.getZ();
+        double[] f = AimMath.laneForward(yaw0), r = AimMath.laneRight(yaw0);
+        f0x = f[0]; f0z = f[1];
+        boolean left = w_stepSide != null && "Left".equals(w_stepSide.getCurrent());
+        s0x = left ? -r[0] : r[0]; s0z = left ? -r[1] : r[1];
+        double spacing = readSlider(w_spacing, 6.8);
+        if (readToggle(w_wholeHollows, false)) {
+            double[][] corners = {{HOLLOWS_MIN, HOLLOWS_MIN}, {HOLLOWS_MAX, HOLLOWS_MIN}, {HOLLOWS_MIN, HOLLOWS_MAX}, {HOLLOWS_MAX, HOLLOWS_MAX}};
+            double uMin = 1e9, uMax = -1e9, vMin = 1e9, vMax = -1e9;
+            for (double[] c : corners) {
+                double u = (c[0] - sx0) * f0x + (c[1] - sz0) * f0z, v = (c[0] - sx0) * s0x + (c[1] - sz0) * s0z;
+                uMin = Math.min(uMin, u); uMax = Math.max(uMax, u); vMin = Math.min(vMin, v); vMax = Math.max(vMax, v);
+            }
+            if (vMax < spacing * 1.5 && -vMin > vMax) { s0x = -s0x; s0z = -s0z; vMax = -vMin; }   // more room on the other side
+            uLo = uMin; uHi = uMax; vHi = vMax;
+        } else {
+            double size = readSlider(w_zoneSize, 600);
+            double len = readSlider(w_laneLength, 0);
+            uLo = 0; uHi = len > 0 ? len : size; vHi = size;
+        }
+    }
+
+    /**
+     * Called every tick while digging. At the end of a lane: dig sideways one lane spacing, then turn round and
+     * dig back the other way. Finishes when the next lane would fall outside the working area.
+     */
+    private boolean advanceLane(LocalPlayer p, long now) {
+        double u = (p.getX() - sx0) * f0x + (p.getZ() - sz0) * f0z;
+        double v = (p.getX() - sx0) * s0x + (p.getZ() - sz0) * s0z;
+        double spacing = readSlider(w_spacing, 6.8);
+        if (segment == 0) {
+            boolean end = laneDir > 0 ? u >= uHi : u <= uLo;
+            if (!end || exec != null || hopPhase != 0 || loot.looting()) return true;
+            if (v + spacing > vHi + 0.5) {
+                finish("Area finished after " + (lanesDone + 1) + " lanes.");
+                return false;
+            }
+            segment = 1;
+            segLen = spacing * (0.96 + 0.08 * rnd.nextDouble());
+            laneYaw = AimMath.yawTo(s0x, s0z);
+            beginSegment(p, now);
+        } else {
+            double along = (p.getX() - startX) * s0x + (p.getZ() - startZ) * s0z;
+            if (along < segLen || exec != null || hopPhase != 0 || loot.looting()) return true;
+            segment = 0;
+            laneDir = -laneDir;
+            lanesDone++;
+            laneYaw = laneDir > 0 ? yaw0 : yaw0 + 180.0;
+            beginSegment(p, now);
+        }
+        return true;
+    }
+
+    private void beginSegment(LocalPlayer p, long now) {
+        startX = p.getX();
+        startZ = p.getZ();
+        laneKeeper.reset();
+        planner.reset();
+        recoverUntil = 0;
+        navTriggerAt = -1;
+        navResumeAt = now + 250 + rnd.nextInt(300);          // look round to the new heading, then dig
     }
 
     private void fail(String reason) {
@@ -874,6 +964,33 @@ public class Mining implements Macro {
             }
         }
         return steer;
+    }
+
+    /**
+     * Last line of defence against walking off a ledge by accident: when the next half block of movement would
+     * put any corner of the player over a drop of two or more blocks, and the route is not meant to drop there,
+     * crouch. Crouching cannot slip off an edge.
+     */
+    private void edgeGuard(LocalPlayer p, ClientLevel lv, Minecraft mc) {
+        if (exec == null || exec.leaving || !p.onGround()) return;
+        if (!(exec.forward || exec.left || exec.right || exec.back)) return;
+        Options o = mc.options;
+        double fwd = (exec.forward ? 1 : 0) - (exec.back ? 1 : 0), str = (exec.right ? 1 : 0) - (exec.left ? 1 : 0);
+        double yaw = Math.toRadians(p.getYRot());
+        double dx = -Math.sin(yaw) * fwd - Math.cos(yaw) * str, dz = Math.cos(yaw) * fwd - Math.sin(yaw) * str;
+        double len = Math.hypot(dx, dz);
+        if (len < 1e-6) return;
+        Vec3 v = p.getDeltaMovement();
+        double px = p.getX() + dx / len * 0.5 + v.x * 2, pz = p.getZ() + dz / len * 0.5 + v.z * 2;
+        int by = Mth.floor(p.getY() + 0.01);
+        NavWorld nav = new NavWorld(lv);
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                int cx = Mth.floor(px + 0.3 * sx), cz = Mth.floor(pz + 0.3 * sz);
+                if (!nav.passable(cx, by, cz) || !nav.passable(cx, by + 1, cz)) continue;     // a wall, not a drop
+                if (nav.fallDistance(cx, by, cz, 1) < 0) { setKey(o.keyShift, true); return; }
+            }
+        }
     }
 
     private void stopRoute(Minecraft mc) {
@@ -1081,6 +1198,11 @@ public class Mining implements Macro {
         w_stuckSec     = find(SliderWidget.class,       "Stuck Timeout (s)",     "General");
         w_maxYChange   = find(SliderWidget.class,       "Max Y Change (blocks)", "General");
         w_laneLength   = find(SliderWidget.class,       "Lane Length (blocks)",  "General");
+        w_serpentine   = find(ToggleWidget.class,       "Serpentine Lanes",      "General");
+        w_spacing      = find(SliderWidget.class,       "Lane Spacing (blocks)", "General");
+        w_zoneSize     = find(SliderWidget.class,       "Zone Size (blocks)",    "General");
+        w_wholeHollows = find(ToggleWidget.class,       "Whole Hollows",         "General");
+        w_stepSide     = find(DropdownWidget.class,     "Step Side",             "General");
         w_snapCardinal = find(ToggleWidget.class,       "Snap To Cardinal",      "General");
         w_alertSound   = find(ToggleWidget.class,       "Alert Sound",           "General");
         w_avoid        = find(ToggleWidget.class,       "Avoid Hazards",         "General");
