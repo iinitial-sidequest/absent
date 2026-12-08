@@ -47,13 +47,19 @@ public final class Unminable {
         if (n >= BREAKS_TO_TRUST) { blocks.remove(b); strikes.remove(b); }
     }
 
-    /** Glass of every colour and its panes never break on the server (seen in the recording), so skip them from the start. */
+    /**
+     * Stone and ores are broken instantly (mining spread), so anything that is not is a block to go round: glass and
+     * panes (never break on the server), dirt, mithril (wool, prismarine, polished diorite) and crystals (amethyst).
+     */
     private static final Map<Block, Boolean> glassCache = new HashMap<>();
 
     private static boolean neverBreaks(BlockState st) {
         return glassCache.computeIfAbsent(st.getBlock(), b -> {
             String path = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(b).getPath();
-            return path.endsWith("glass") || path.endsWith("glass_pane");
+            return path.endsWith("glass") || path.endsWith("glass_pane")
+                    || path.contains("dirt") || path.equals("podzol") || path.equals("mud")
+                    || path.endsWith("_wool") || path.contains("prismarine") || path.equals("polished_diorite")
+                    || path.contains("amethyst");
         });
     }
 
